@@ -1,0 +1,67 @@
+
+services:
+  servidor-a:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.servidor
+    ports:
+      - "8080:8080"
+      - "8085:8085"
+    environment:
+      VAIJUNTO_EMPRESA_ID: empresa-a
+      VAIJUNTO_ENDERECO: ":8080"
+      VAIJUNTO_REST_ENDERECO: ":8085"
+      VAIJUNTO_ARQUIVO_DADOS: /dados/empresa-a.json
+      VAIJUNTO_PEERS: empresa-b=http://servidor-b:8085,empresa-c=http://servidor-c:8085
+    volumes:
+      - vaijunto-a-dados:/dados
+    restart: unless-stopped
+
+  servidor-b:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.servidor
+    ports:
+      - "8081:8080"
+      - "8086:8085"
+    environment:
+      VAIJUNTO_EMPRESA_ID: empresa-b
+      VAIJUNTO_ENDERECO: ":8080"
+      VAIJUNTO_REST_ENDERECO: ":8085"
+      VAIJUNTO_ARQUIVO_DADOS: /dados/empresa-b.json
+      VAIJUNTO_PEERS: empresa-a=http://servidor-a:8085,empresa-c=http://servidor-c:8085
+    volumes:
+      - vaijunto-b-dados:/dados
+    restart: unless-stopped
+
+  servidor-c:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.servidor
+    ports:
+      - "8082:8080"
+      - "8087:8085"
+    environment:
+      VAIJUNTO_EMPRESA_ID: empresa-c
+      VAIJUNTO_ENDERECO: ":8080"
+      VAIJUNTO_REST_ENDERECO: ":8085"
+      VAIJUNTO_ARQUIVO_DADOS: /dados/empresa-c.json
+      VAIJUNTO_PEERS: empresa-a=http://servidor-a:8085,empresa-b=http://servidor-b:8085
+    volumes:
+      - vaijunto-c-dados:/dados
+    restart: unless-stopped
+
+  cliente:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cliente
+    depends_on:
+      - servidor-a
+    command: ["-servidor", "servidor-a:8080"]
+    stdin_open: true
+    tty: true
+
+volumes:
+  vaijunto-a-dados:
+  vaijunto-b-dados:
+  vaijunto-c-dados:
