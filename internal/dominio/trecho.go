@@ -6,12 +6,14 @@ type Cidade string
 // Trecho representa o intervalo entre duas cidades adjacentes
 // de uma carona pertencente a uma empresa.
 type Trecho struct {
-	EmpresaID string  `json:"empresa_id"`
-	IDCarona  string  `json:"id_carona"`
-	Indice    int     `json:"indice"`
-	Origem    Cidade  `json:"origem"`
-	Destino   Cidade  `json:"destino"`
-	Preco     float64 `json:"preco,omitempty"`
+	EmpresaID         string  `json:"empresa_id"`
+	IDCarona          string  `json:"id_carona"`
+	Indice            int     `json:"indice"`
+	Origem            Cidade  `json:"origem"`
+	Destino           Cidade  `json:"destino"`
+	Preco             float64 `json:"preco,omitempty"`
+	Motorista         string  `json:"motorista,omitempty"`
+	CarteiraMotorista string  `json:"carteira_motorista,omitempty"`
 }
 
 // TrechosDaRota transforma uma rota ordenada em trechos elementares.

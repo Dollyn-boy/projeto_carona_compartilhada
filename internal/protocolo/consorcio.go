@@ -28,12 +28,20 @@ type PrepararTransacaoDados struct {
 	Trechos    []TrechoDados `json:"trechos"`
 }
 
+// CancelarReservaCoordenadaDados autoriza a remoção da reserva local após a
+// solicitação do passageiro ao coordenador original.
+type CancelarReservaCoordenadaDados struct {
+	ReservaID  int    `json:"reserva_id"`
+	Passageiro string `json:"passageiro"`
+}
+
 // TransacaoParticipanteResposta confirma o estado observado pelo participante.
 type TransacaoParticipanteResposta struct {
-	TransacaoID string `json:"transacao_id"`
-	EmpresaID   string `json:"empresa_id"`
-	Estado      string `json:"estado"`
-	ReservaID   int    `json:"reserva_id,omitempty"`
+	TransacaoID string        `json:"transacao_id"`
+	EmpresaID   string        `json:"empresa_id"`
+	Estado      string        `json:"estado"`
+	ReservaID   int           `json:"reserva_id,omitempty"`
+	Trechos     []TrechoDados `json:"trechos,omitempty"`
 }
 
 // CoordenarReservaResposta é devolvido ao passageiro pelo servidor que

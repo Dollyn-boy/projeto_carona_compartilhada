@@ -10,6 +10,7 @@ type Usuario struct {
 	Usuario   string `json:"usuario"`
 	SenhaHash string `json:"senha_hash"`
 	Role      string `json:"role"`
+	Carteira  string `json:"carteira,omitempty"`
 }
 
 func HashSenha(senha string) string {

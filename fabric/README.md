@@ -21,6 +21,7 @@ A topologia de desenvolvimento do `test-network` não deve ser confundida com a 
 
 - Decisões: `../docs/decisoes-ledger.md`
 - Checklist: `../docs/checklist-fase3.md`
+- Testes locais e integração: `../docs/testes-fase3.md`
 - Arquitetura e fluxos: `../docs/arquitetura-ledger-fabric.md`
 - Preparação do ambiente Windows 11 + WSL2: `../docs/ambiente-fabric-wsl2.md`
 

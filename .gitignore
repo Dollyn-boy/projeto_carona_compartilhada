@@ -1,6 +1,9 @@
 # Estado persistente local; nao versionar cadastros e reservas de execucao.
 /dados/dados.json
 /dados/.dados-*.tmp
+/dados/carteiras.enc
+/dados/carteiras.enc.tmp
+/dados/*.enc
 
 # Materiais privados e dados gerados pelo Hyperledger Fabric.
 /fabric/network/organizations/
@@ -16,3 +19,6 @@
 # Artefatos locais do chaincode Fabric.
 /fabric/chaincode/vaijunto-ledger/chaincode-go/vendor/
 /fabric/chaincode/vaijunto-ledger/chaincode-go/*.tar.gz
+/cmd/servidor/dados/dados.json
+/cmd/servidor/dados/carteiras.enc
+/cmd/servidor/dados/carteiras.enc.tmp

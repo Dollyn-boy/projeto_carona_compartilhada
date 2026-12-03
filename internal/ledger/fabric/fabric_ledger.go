@@ -1,291 +1,345 @@
+// Package fabric implementa a porta ledger.Ledger usando o protocolo do Fabric Gateway.
+// A implementação é desacoplada do SDK por GatewayClient para permitir testes com fake.
 package fabric
 
 import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
-	domain "vaijunto/internal/ledger"
+	ledgerdomain "vaijunto/internal/ledger"
 )
 
-// FabricLedger implementa a fronteira financeira do VaiJunto utilizando
-// um Client Fabric compartilhado pela aplicação.
-//
-// O Client é criado na inicialização do servidor e fechado pelo componente
-// que o criou. FabricLedger não abre nem fecha conexões próprias.
-type FabricLedger struct {
-	client *Client
+type GatewayClient interface {
+	SubmitTransaction(ctx context.Context, function string, args ...string) ([]byte, error)
+	EvaluateTransaction(ctx context.Context, function string, args ...string) ([]byte, error)
 }
 
-// NewFabricLedger recebe um Client já conectado ao Fabric.
-func NewFabricLedger(client *Client) (*FabricLedger, error) {
-	if client == nil {
-		return nil, fmt.Errorf("cliente Fabric não informado")
-	}
+type definitiveFailureClassifier interface {
+	IsDefinitiveFailure(error) bool
+}
 
+type FabricLedger struct{ client GatewayClient }
+
+var _ ledgerdomain.Ledger = (*FabricLedger)(nil)
+
+func NewFabricLedger(client GatewayClient) (*FabricLedger, error) {
+	if client == nil {
+		return nil, errors.New("cliente Fabric não informado")
+	}
 	return &FabricLedger{client: client}, nil
 }
 
-// Garante em tempo de compilação que FabricLedger implementa domain.Ledger.
-var _ domain.Ledger = (*FabricLedger)(nil)
-
-// RegistrarCarteira ainda não pode ser implementado com segurança pelo
-// chaincode atual: CadastroCarteira exige AssinaturaPosse, mas CreateWallet
-// recebe somente a chave pública e não valida prova de posse.
-func (f *FabricLedger) RegistrarCarteira(
-	ctx context.Context,
-	req domain.CadastroCarteira,
-) (domain.Carteira, domain.Recibo, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Carteira{}, domain.Recibo{}, err
-	}
-	if len(req.ChavePublica) == 0 || len(req.AssinaturaPosse) == 0 {
-		return domain.Carteira{}, domain.Recibo{}, fmt.Errorf(
-			"chave pública e assinatura de prova de posse são obrigatórias",
-		)
-	}
-
-	return domain.Carteira{}, domain.Recibo{}, fmt.Errorf(
-		"registro de carteira indisponível: o chaincode CreateWallet atual não recebe nem valida AssinaturaPosse",
-	)
+type CommitDesconhecidoError struct {
+	IDOperacao string
+	Cause      error
 }
 
-// ConsultarSaldo recupera Balance e Locked diretamente da carteira no ledger.
-func (f *FabricLedger) ConsultarSaldo(
-	ctx context.Context,
-	endereco string,
-) (domain.Saldo, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Saldo{}, err
-	}
-	if endereco == "" {
-		return domain.Saldo{}, fmt.Errorf("endereço da carteira não informado")
-	}
+func (e *CommitDesconhecidoError) Error() string {
+	return fmt.Sprintf("resultado do commit da operação %s é desconhecido; consulte novamente pelo mesmo ID: %v", e.IDOperacao, e.Cause)
+}
+func (e *CommitDesconhecidoError) Unwrap() error { return e.Cause }
 
-	wallet, err := f.client.GetWallet(endereco)
-	if err != nil {
-		return domain.Saldo{}, err
-	}
-
-	return domain.Saldo{
-		Carteira:   wallet.Address,
-		Disponivel: domain.Quantia(wallet.Balance),
-		Bloqueado:  domain.Quantia(wallet.Locked),
-	}, nil
+type operationWire struct {
+	IDOperacao   string `json:"idOperacao"`
+	Tipo         string `json:"tipo"`
+	IDReserva    string `json:"idReserva"`
+	IDTrecho     string `json:"idTrecho"`
+	Carteira     string `json:"carteira"`
+	Valor        int64  `json:"valor"`
+	Estado       string `json:"estado"`
+	Fingerprint  string `json:"fingerprint"`
+	TxID         string `json:"txId"`
+	ConfirmadoEm string `json:"confirmadoEm"`
+}
+type walletWire struct {
+	Address      string `json:"address"`
+	PublicKeyHex string `json:"publicKeyHex"`
+	Balance      int64  `json:"balance"`
+	Locked       int64  `json:"locked"`
+	NextNonce    uint64 `json:"nextNonce"`
+	CreatedAt    string `json:"createdAt"`
+}
+type escrowWire struct {
+	IDReserva   string `json:"idReserva"`
+	Pagador     string `json:"pagador"`
+	ValorTotal  int64  `json:"valorTotal"`
+	Restante    int64  `json:"restante"`
+	Reembolsado int64  `json:"reembolsado"`
+	Estado      string `json:"estado"`
+	Pernas      []struct {
+		IDTrecho          string `json:"idTrecho"`
+		EmpresaID         string `json:"empresaId"`
+		CarteiraMotorista string `json:"carteiraMotorista"`
+		Valor             int64  `json:"valor"`
+		Concluida         bool   `json:"concluida"`
+		TxID              string `json:"txId"`
+	} `json:"pernas"`
+	CriadoEm     string `json:"criadoEm"`
+	AtualizadoEm string `json:"atualizadoEm"`
+}
+type historyWire struct {
+	TxID      string `json:"txId"`
+	Timestamp string `json:"timestamp"`
+	Available int64  `json:"disponivel"`
+	Locked    int64  `json:"bloqueado"`
 }
 
-// Transferir submete uma transferência assinada pelo proprietário da carteira
-// de origem. A assinatura deve ter sido criada sobre o payload esperado pelo
-// chaincode: id, from, to, amount e nonce.
-func (f *FabricLedger) Transferir(
-	ctx context.Context,
-	req domain.Transferencia,
-) (domain.Recibo, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Recibo{}, err
+func parseTime(value string) time.Time {
+	if value == "" {
+		return time.Time{}
 	}
-	if req.IDOperacao == "" || req.Destino == "" || req.Valor <= 0 {
-		return domain.Recibo{}, fmt.Errorf("dados de transferência inválidos")
-	}
-	if req.Autorizacao.Carteira == "" || len(req.Autorizacao.Assinatura) == 0 {
-		return domain.Recibo{}, fmt.Errorf("autorização da carteira de origem inválida")
-	}
-
-	_, err := f.client.submit(
-		"Transfer",
-		req.IDOperacao,
-		req.Autorizacao.Carteira,
-		req.Destino,
-		formatInt64(int64(req.Valor)),
-		formatUint64(req.Autorizacao.Nonce),
-		hex.EncodeToString(req.Autorizacao.Assinatura),
-	)
-	if err != nil {
-		return domain.Recibo{}, err
-	}
-
-	// SubmitTransaction só retorna após o fluxo de submissão/commit do Gateway.
-	// O chaincode atual não retorna um OperationRecord com TxID para Transfer,
-	// portanto o recibo ainda não consegue preencher TxID.
-	return domain.Recibo{
-		IDOperacao: req.IDOperacao,
-		Estado:     "CONFIRMADA",
-	}, nil
+	parsed, _ := time.Parse(time.RFC3339Nano, value)
+	return parsed
 }
-
-// BloquearReserva cria o escrow e registra todas as pernas financeiras.
-func (f *FabricLedger) BloquearReserva(
-	ctx context.Context,
-	req domain.BloqueioReserva,
-) (domain.Recibo, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Recibo{}, err
-	}
-
-	operation, err := f.client.CreateEscrow(req)
-	if err != nil {
-		return domain.Recibo{}, err
-	}
-
-	return operationReceipt(operation, req.IDOperacao), nil
+func receiptFromOperation(op operationWire) ledgerdomain.Recibo {
+	return ledgerdomain.Recibo{IDOperacao: op.IDOperacao, TxID: op.TxID, Estado: op.Estado, ConfirmadoEm: parseTime(op.ConfirmadoEm)}
 }
-
-// ConfirmarTrechoConcluido liquida somente a perna identificada no pedido.
-func (f *FabricLedger) ConfirmarTrechoConcluido(
-	ctx context.Context,
-	req domain.ConfirmacaoTrecho,
-) (domain.Recibo, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Recibo{}, err
+func (f *FabricLedger) ensureContext(ctx context.Context) error {
+	if f == nil || f.client == nil {
+		return errors.New("adaptador Fabric não inicializado")
 	}
-
-	operation, err := f.client.SettleEscrowSegment(req)
-	if err != nil {
-		return domain.Recibo{}, err
-	}
-
-	return operationReceipt(operation, req.IDOperacao), nil
-}
-
-// CancelarReserva devolve ao passageiro o valor ainda bloqueado no escrow.
-func (f *FabricLedger) CancelarReserva(
-	ctx context.Context,
-	req domain.CancelamentoReserva,
-) (domain.Recibo, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Recibo{}, err
-	}
-
-	operation, err := f.client.RefundEscrow(req)
-	if err != nil {
-		return domain.Recibo{}, err
-	}
-
-	return operationReceipt(operation, req.IDOperacao), nil
-}
-
-// ConsultarOperacao recupera o OperationRecord armazenado pelo chaincode
-// no namespace op:<IDOperacao>.
-func (f *FabricLedger) ConsultarOperacao(
-	ctx context.Context,
-	idOperacao string,
-) (domain.Recibo, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Recibo{}, err
-	}
-	if idOperacao == "" {
-		return domain.Recibo{}, fmt.Errorf("ID da operação não informado")
-	}
-
-	result, err := f.client.evaluate("GetOperation", idOperacao)
-	if err != nil {
-		return domain.Recibo{}, err
-	}
-
-	var operation OperationResult
-	if err := json.Unmarshal(result, &operation); err != nil {
-		return domain.Recibo{}, fmt.Errorf(
-			"falha ao interpretar operação %s: %w",
-			idOperacao,
-			err,
-		)
-	}
-
-	return operationReceipt(operation, idOperacao), nil
-}
-
-// ConsultarEscrow converte a representação JSON do chaincode para os tipos
-// independentes do Fabric definidos no pacote de domínio.
-func (f *FabricLedger) ConsultarEscrow(
-	ctx context.Context,
-	idReserva string,
-) (domain.Escrow, error) {
-	if err := contextError(ctx); err != nil {
-		return domain.Escrow{}, err
-	}
-	if idReserva == "" {
-		return domain.Escrow{}, fmt.Errorf("ID da reserva não informado")
-	}
-
-	fabricEscrow, err := f.client.GetEscrow(idReserva)
-	if err != nil {
-		return domain.Escrow{}, err
-	}
-
-	legs := make([]domain.PernaEscrow, 0, len(fabricEscrow.Legs))
-	for _, leg := range fabricEscrow.Legs {
-		legs = append(legs, domain.PernaEscrow{
-			IDTrecho:          leg.IDTrecho,
-			EmpresaID:         leg.EmpresaID,
-			CarteiraMotorista: leg.CarteiraMotorista,
-			Valor:             domain.Quantia(leg.Valor),
-			Concluida:         leg.Concluida,
-		})
-	}
-
-	return domain.Escrow{
-		IDReserva:     fabricEscrow.ID,
-		Pagador:       fabricEscrow.Passenger,
-		ValorTotal:    domain.Quantia(fabricEscrow.Amount),
-		ValorRestante: domain.Quantia(fabricEscrow.Remaining),
-		Estado:        fabricEscrow.Status,
-		Pernas:        legs,
-	}, nil
-}
-
-// ConsultarHistorico ainda não possui uma consulta equivalente no chaincode.
-// Retorna erro explícito para não simular um histórico incompleto.
-func (f *FabricLedger) ConsultarHistorico(
-	ctx context.Context,
-	req domain.ConsultaHistorico,
-) ([]domain.EventoHistorico, error) {
-	if err := contextError(ctx); err != nil {
-		return nil, err
-	}
-	if req.Carteira == "" {
-		return nil, fmt.Errorf("carteira não informada para consulta de histórico")
-	}
-
-	return nil, fmt.Errorf(
-		"consulta de histórico ainda não implementada no chaincode Fabric",
-	)
-}
-
-func operationReceipt(
-	operation OperationResult,
-	fallbackID string,
-) domain.Recibo {
-	id := operation.IDOperacao
-	if id == "" {
-		id = fallbackID
-	}
-
-	var confirmedAt time.Time
-	if operation.ConfirmadoEm != "" {
-		confirmedAt, _ = time.Parse(time.RFC3339Nano, operation.ConfirmadoEm)
-	}
-
-	return domain.Recibo{
-		IDOperacao:   id,
-		TxID:         operation.TxID,
-		Estado:       operation.Estado,
-		ConfirmadoEm: confirmedAt,
-	}
-}
-
-func contextError(ctx context.Context) error {
 	if ctx == nil {
-		return nil
+		return errors.New("contexto obrigatório")
 	}
 	return ctx.Err()
 }
-
-func formatInt64(value int64) string {
-	return fmt.Sprintf("%d", value)
+func (f *FabricLedger) getOperation(ctx context.Context, id string) (operationWire, error) {
+	var op operationWire
+	data, err := f.client.EvaluateTransaction(ctx, "GetOperation", id)
+	if err != nil {
+		message := strings.ToLower(err.Error())
+		if strings.Contains(message, "op:") && (strings.Contains(message, "não encontrado") || strings.Contains(message, "nao encontrado") || strings.Contains(message, "not found")) {
+			return op, fmt.Errorf("%w: operação %s", ledgerdomain.ErrRegistroNaoEncontrado, id)
+		}
+		return op, err
+	}
+	err = json.Unmarshal(data, &op)
+	return op, err
 }
 
-func formatUint64(value uint64) string {
-	return fmt.Sprintf("%d", value)
+// submitOperation aguarda o commit pelo SubmitTransaction. Em caso de erro,
+// consulta o ID idempotente antes de classificar o resultado como desconhecido.
+func (f *FabricLedger) submitOperation(ctx context.Context, id, function string, args ...string) (ledgerdomain.Recibo, error) {
+	if err := f.ensureContext(ctx); err != nil {
+		return ledgerdomain.Recibo{}, err
+	}
+	result, submitErr := f.client.SubmitTransaction(ctx, function, args...)
+	if submitErr != nil {
+		if classifier, ok := f.client.(definitiveFailureClassifier); ok && classifier.IsDefinitiveFailure(submitErr) {
+			return ledgerdomain.Recibo{}, submitErr
+		}
+		reconcileCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		previous, queryErr := f.getOperation(reconcileCtx, id)
+		if queryErr == nil && previous.IDOperacao == id && previous.TxID != "" {
+			return receiptFromOperation(previous), nil
+		}
+		return ledgerdomain.Recibo{}, &CommitDesconhecidoError{IDOperacao: id, Cause: errors.Join(submitErr, queryErr)}
+	}
+	var op operationWire
+	if err := json.Unmarshal(result, &op); err == nil && op.IDOperacao == id && op.TxID != "" {
+		return receiptFromOperation(op), nil
+	}
+	stored, err := f.getOperation(ctx, id)
+	if err != nil {
+		return ledgerdomain.Recibo{}, fmt.Errorf("transação enviada, mas recibo %s não pôde ser consultado: %w", id, err)
+	}
+	if stored.IDOperacao != id || stored.TxID == "" {
+		return ledgerdomain.Recibo{}, fmt.Errorf("resposta de operação inconsistente para %s", id)
+	}
+	return receiptFromOperation(stored), nil
+}
+
+func (f *FabricLedger) RegistrarCarteira(ctx context.Context, req ledgerdomain.CadastroCarteira) (ledgerdomain.Carteira, ledgerdomain.Recibo, error) {
+	if err := f.ensureContext(ctx); err != nil {
+		return ledgerdomain.Carteira{}, ledgerdomain.Recibo{}, err
+	}
+	if len(req.ChavePublica) != 32 || len(req.AssinaturaPosse) != 64 {
+		return ledgerdomain.Carteira{}, ledgerdomain.Recibo{}, errors.New("chave pública ou prova de posse Ed25519 inválida")
+	}
+	publicHex := hex.EncodeToString(req.ChavePublica)
+	address, err := ledgerdomain.DeriveWalletAddress(publicHex)
+	if err != nil {
+		return ledgerdomain.Carteira{}, ledgerdomain.Recibo{}, err
+	}
+	opID := "wallet-register:" + address
+	_, err = f.submitOperation(ctx, opID, "RegisterWallet", opID, publicHex, hex.EncodeToString(req.AssinaturaPosse))
+	if err != nil {
+		return ledgerdomain.Carteira{}, ledgerdomain.Recibo{}, err
+	}
+	data, err := f.client.EvaluateTransaction(ctx, "GetWallet", address)
+	if err != nil {
+		return ledgerdomain.Carteira{}, ledgerdomain.Recibo{}, err
+	}
+	var wallet walletWire
+	if err := json.Unmarshal(data, &wallet); err != nil {
+		return ledgerdomain.Carteira{}, ledgerdomain.Recibo{}, err
+	}
+	op, err := f.getOperation(ctx, opID)
+	if err != nil {
+		return ledgerdomain.Carteira{}, ledgerdomain.Recibo{}, err
+	}
+	return ledgerdomain.Carteira{Endereco: address, ChavePublica: req.ChavePublica, CriadaEm: parseTime(wallet.CreatedAt)}, receiptFromOperation(op), nil
+}
+
+func (f *FabricLedger) ConsultarSaldo(ctx context.Context, address string) (ledgerdomain.Saldo, error) {
+	if err := f.ensureContext(ctx); err != nil {
+		return ledgerdomain.Saldo{}, err
+	}
+	data, err := f.client.EvaluateTransaction(ctx, "GetBalance", address)
+	if err != nil {
+		return ledgerdomain.Saldo{}, err
+	}
+	var available, locked int64
+	n, err := fmt.Sscanf(strings.TrimSpace(string(data)), "disponivel=%d bloqueado=%d", &available, &locked)
+	if err != nil || n != 2 {
+		return ledgerdomain.Saldo{}, fmt.Errorf("resposta de saldo inválida: %s", data)
+	}
+	return ledgerdomain.Saldo{Carteira: address, Disponivel: ledgerdomain.Quantia(available), Bloqueado: ledgerdomain.Quantia(locked)}, nil
+}
+
+func (f *FabricLedger) Transferir(ctx context.Context, req ledgerdomain.Transferencia) (ledgerdomain.Recibo, error) {
+	if strings.TrimSpace(req.IDOperacao) == "" || req.Autorizacao.Carteira == "" || req.Destino == "" || req.Valor <= 0 || len(req.Autorizacao.Assinatura) != 64 {
+		return ledgerdomain.Recibo{}, errors.New("dados de transferência inválidos")
+	}
+	return f.submitOperation(ctx, req.IDOperacao, "Transfer", req.IDOperacao, req.Autorizacao.Carteira, req.Destino,
+		fmt.Sprintf("%d", req.Valor), fmt.Sprintf("%d", req.Autorizacao.Nonce), hex.EncodeToString(req.Autorizacao.Assinatura))
+}
+
+func (f *FabricLedger) BloquearReserva(ctx context.Context, req ledgerdomain.BloqueioReserva) (ledgerdomain.Recibo, error) {
+	if req.IDOperacao == "" || req.IDReserva == "" || req.Autorizacao.Carteira == "" || req.ValorTotal <= 0 || len(req.Pernas) == 0 || len(req.Autorizacao.Assinatura) != 64 {
+		return ledgerdomain.Recibo{}, errors.New("dados de bloqueio de reserva inválidos")
+	}
+	var sum ledgerdomain.Quantia
+	seen := make(map[string]bool, len(req.Pernas))
+	for _, leg := range req.Pernas {
+		if leg.IDTrecho == "" || leg.EmpresaID == "" || leg.CarteiraMotorista == "" || leg.Valor <= 0 || seen[leg.IDTrecho] {
+			return ledgerdomain.Recibo{}, fmt.Errorf("perna financeira inválida ou repetida: %s", leg.IDTrecho)
+		}
+		seen[leg.IDTrecho] = true
+		if sum > ledgerdomain.Quantia(^uint64(0)>>1)-leg.Valor {
+			return ledgerdomain.Recibo{}, errors.New("soma das pernas excede int64")
+		}
+		sum += leg.Valor
+	}
+	if sum != req.ValorTotal {
+		return ledgerdomain.Recibo{}, fmt.Errorf("soma das pernas (%d) difere do total (%d)", sum, req.ValorTotal)
+	}
+	legsJSON, err := json.Marshal(req.Pernas)
+	if err != nil {
+		return ledgerdomain.Recibo{}, err
+	}
+	return f.submitOperation(ctx, req.IDOperacao, "CreateEscrow", req.IDOperacao, req.IDReserva,
+		req.Autorizacao.Carteira, fmt.Sprintf("%d", req.ValorTotal), string(legsJSON),
+		fmt.Sprintf("%d", req.Autorizacao.Nonce), hex.EncodeToString(req.Autorizacao.Assinatura))
+}
+
+func (f *FabricLedger) ConfirmarTrechoConcluido(ctx context.Context, req ledgerdomain.ConfirmacaoTrecho) (ledgerdomain.Recibo, error) {
+	if req.IDOperacao == "" || req.IDReserva == "" || req.IDTrecho == "" || req.Autorizacao.Carteira == "" || len(req.Autorizacao.Assinatura) != 64 {
+		return ledgerdomain.Recibo{}, errors.New("dados de confirmação de trecho inválidos")
+	}
+	return f.submitOperation(ctx, req.IDOperacao, "CompleteEscrowLeg", req.IDOperacao, req.IDReserva,
+		req.IDTrecho, req.Autorizacao.Carteira, fmt.Sprintf("%d", req.Autorizacao.Nonce), hex.EncodeToString(req.Autorizacao.Assinatura))
+}
+
+func (f *FabricLedger) CancelarReserva(ctx context.Context, req ledgerdomain.CancelamentoReserva) (ledgerdomain.Recibo, error) {
+	if req.IDOperacao == "" || req.IDReserva == "" || req.Autorizacao.Carteira == "" || len(req.Autorizacao.Assinatura) != 64 {
+		return ledgerdomain.Recibo{}, errors.New("dados de cancelamento inválidos")
+	}
+	return f.submitOperation(ctx, req.IDOperacao, "RefundEscrow", req.IDOperacao, req.IDReserva,
+		req.Autorizacao.Carteira, fmt.Sprintf("%d", req.Autorizacao.Nonce), hex.EncodeToString(req.Autorizacao.Assinatura))
+}
+
+func (f *FabricLedger) ConsultarOperacao(ctx context.Context, id string) (ledgerdomain.Recibo, error) {
+	if err := f.ensureContext(ctx); err != nil {
+		return ledgerdomain.Recibo{}, err
+	}
+	op, err := f.getOperation(ctx, id)
+	if err != nil {
+		return ledgerdomain.Recibo{}, err
+	}
+	return receiptFromOperation(op), nil
+}
+
+func (f *FabricLedger) ConsultarEscrow(ctx context.Context, idReserva string) (ledgerdomain.Escrow, error) {
+	if err := f.ensureContext(ctx); err != nil {
+		return ledgerdomain.Escrow{}, err
+	}
+	data, err := f.client.EvaluateTransaction(ctx, "GetEscrow", idReserva)
+	if err != nil {
+		message := strings.ToLower(err.Error())
+		if strings.Contains(message, "escrow:") && (strings.Contains(message, "não encontrado") || strings.Contains(message, "nao encontrado") || strings.Contains(message, "not found")) {
+			return ledgerdomain.Escrow{}, fmt.Errorf("%w: %s", ledgerdomain.ErrRegistroNaoEncontrado, idReserva)
+		}
+		return ledgerdomain.Escrow{}, err
+	}
+	var escrow escrowWire
+	if err := json.Unmarshal(data, &escrow); err != nil {
+		return ledgerdomain.Escrow{}, err
+	}
+	result := ledgerdomain.Escrow{
+		IDReserva: escrow.IDReserva, Pagador: escrow.Pagador, ValorTotal: ledgerdomain.Quantia(escrow.ValorTotal),
+		Restante: ledgerdomain.Quantia(escrow.Restante), Reembolsado: ledgerdomain.Quantia(escrow.Reembolsado),
+		Estado: escrow.Estado, CriadoEm: parseTime(escrow.CriadoEm), AtualizadoEm: parseTime(escrow.AtualizadoEm),
+		Pernas: make([]ledgerdomain.PernaEscrow, 0, len(escrow.Pernas)),
+	}
+	for _, leg := range escrow.Pernas {
+		result.Pernas = append(result.Pernas, ledgerdomain.PernaEscrow{IDTrecho: leg.IDTrecho, EmpresaID: leg.EmpresaID,
+			CarteiraMotorista: leg.CarteiraMotorista, Valor: ledgerdomain.Quantia(leg.Valor), Concluida: leg.Concluida, TxID: leg.TxID})
+	}
+	return result, nil
+}
+
+func (f *FabricLedger) ConsultarHistorico(ctx context.Context, req ledgerdomain.ConsultaHistorico) ([]ledgerdomain.EventoHistorico, error) {
+	if err := f.ensureContext(ctx); err != nil {
+		return nil, err
+	}
+	limit := req.Limite
+	if limit <= 0 {
+		limit = 50
+	}
+	data, err := f.client.EvaluateTransaction(ctx, "GetWalletHistory", req.Carteira, fmt.Sprintf("%d", limit))
+	if err != nil {
+		return nil, err
+	}
+	var entries []historyWire
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, err
+	}
+	result := make([]ledgerdomain.EventoHistorico, 0, len(entries))
+	for _, entry := range entries {
+		result = append(result, ledgerdomain.EventoHistorico{ID: entry.TxID, Tipo: "wallet_state",
+			Disponivel: ledgerdomain.Quantia(entry.Available), Bloqueado: ledgerdomain.Quantia(entry.Locked), CriadoEm: parseTime(entry.Timestamp)})
+	}
+	return result, nil
+}
+
+// ConsultarNonce consulta o próximo nonce que o chaincode espera para uma carteira.
+func (f *FabricLedger) ConsultarNonce(ctx context.Context, endereco string) (uint64, error) {
+	if err := f.ensureContext(ctx); err != nil {
+		return 0, err
+	}
+	data, err := f.client.EvaluateTransaction(ctx, "GetNextNonce", endereco)
+	if err != nil {
+		return 0, err
+	}
+	var nonce uint64
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &nonce); err != nil {
+		return 0, fmt.Errorf("nonce inválido retornado pelo chaincode: %q", data)
+	}
+	return nonce, nil
+}
+
+// Mint é exposto apenas para provisionamento/testes de laboratório. O próprio
+// chaincode restringe a chamada ao MSP administrador configurado.
+func (f *FabricLedger) Mint(ctx context.Context, idOperacao, destino string, valor ledgerdomain.Quantia) (ledgerdomain.Recibo, error) {
+	if strings.TrimSpace(destino) == "" || valor <= 0 {
+		return ledgerdomain.Recibo{}, errors.New("destino e valor de emissão devem ser positivos")
+	}
+	return f.submitOperation(ctx, idOperacao, "Mint", idOperacao, destino, fmt.Sprintf("%d", valor))
 }

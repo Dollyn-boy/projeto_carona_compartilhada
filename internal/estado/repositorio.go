@@ -52,6 +52,41 @@ func NovoRepositorio() *Repositorio {
 // EmpresaID informa a identidade persistida neste repositório.
 func (r *Repositorio) EmpresaID() string { return r.empresaID }
 
+// AssociarCarteiraUsuario persiste somente o endereço público da carteira.
+// A chave privada fica no cofre criptografado local, fora de dados.json.
+func (r *Repositorio) AssociarCarteiraUsuario(usuario, endereco string) error {
+	usuario = strings.TrimSpace(usuario)
+	endereco = strings.TrimSpace(endereco)
+	if usuario == "" || endereco == "" {
+		return fmt.Errorf("usuario e endereco da carteira sao obrigatorios")
+	}
+	return r.alterar(func() error {
+		registro, ok := r.usuarios[usuario]
+		if !ok {
+			return fmt.Errorf("usuario %q nao encontrado", usuario)
+		}
+		if registro.Carteira != "" && registro.Carteira != endereco {
+			return fmt.Errorf("usuario %q ja possui outra carteira vinculada", usuario)
+		}
+		registro.Carteira = endereco
+		return nil
+	})
+}
+
+// CarteiraUsuario retorna o endereço público associado ao usuário.
+func (r *Repositorio) CarteiraUsuario(usuario string) (string, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	registro, ok := r.usuarios[strings.TrimSpace(usuario)]
+	if !ok {
+		return "", fmt.Errorf("usuario %q nao encontrado", usuario)
+	}
+	if registro.Carteira == "" {
+		return "", fmt.Errorf("usuario %q ainda nao possui carteira vinculada", usuario)
+	}
+	return registro.Carteira, nil
+}
+
 // Mantem compatibilidade com o codigo existente e com os testes.
 // O identificador "local" e usado quando nenhuma empresa e especificada.
 func NovoRepositorioComArquivo(caminho string) (*Repositorio, error) {
@@ -368,6 +403,10 @@ func (r *Repositorio) BuscarItinerarios(origem, destino dominio.Cidade) ([]domin
 			continue
 		}
 		for _, trecho := range dominio.TrechosDaRotaComPrecos(r.empresaID, chave, carona.Rota, carona.Preco) {
+			trecho.Motorista = carona.Motorista
+			if usuario, ok := r.usuarios[carona.Motorista]; ok {
+				trecho.CarteiraMotorista = usuario.Carteira
+			}
 			livres := r.assentos[chave][trecho.Indice]
 			if livres > 0 {
 				// Se houver assentos livres, adiciona a aresta ao grafo de itinerários disponíveis.
@@ -410,6 +449,10 @@ func (r *Repositorio) aplicarPrecoTrechoLocked(trecho dominio.Trecho) (dominio.T
 		return dominio.Trecho{}, fmt.Errorf("preco invalido persistido na carona %s", trecho.IDCarona)
 	}
 	trecho.Preco = precos[trecho.Indice]
+	trecho.Motorista = carona.Motorista
+	if usuario, ok := r.usuarios[carona.Motorista]; ok {
+		trecho.CarteiraMotorista = usuario.Carteira
+	}
 	return trecho, nil
 }
 
@@ -516,23 +559,37 @@ func (r *Repositorio) ConsultarReservas(passageiro string) ([]dominio.Reserva, e
 
 // CancelarReserva remove a reserva e devolve os assentos de seus trechos.
 func (r *Repositorio) CancelarReserva(idReserva int, passageiro string) error {
+	return r.cancelarReservaInterna(idReserva, passageiro, false, false)
+}
+
+// cancelarReservaInterna centraliza a liberação dos assentos. A modalidade
+// coordenada só é chamada pelo protocolo de coordenação depois de validar o
+// passageiro e a transação global; a rota pública local continua bloqueada.
+func (r *Repositorio) cancelarReservaInterna(idReserva int, passageiro string, permitirCoordenada, ausenteOK bool) error {
+	if idReserva <= 0 || strings.TrimSpace(passageiro) == "" {
+		return fmt.Errorf("reserva e passageiro obrigatorios")
+	}
 	chaveReserva := strconv.Itoa(idReserva)
 
-	// Descobre os trechos sem manter o mutex geral enquanto espera pelas travas.
 	r.mu.RLock()
 	reservaInicial, existe := r.reservas[chaveReserva]
 	if !existe {
 		r.mu.RUnlock()
+		if ausenteOK {
+			return nil
+		}
 		return fmt.Errorf("reserva %d nao encontrada", idReserva)
 	}
 	if reservaInicial.Passageiro != passageiro {
 		r.mu.RUnlock()
 		return fmt.Errorf("acesso negado: voce nao tem permissao para cancelar a reserva %d", idReserva)
 	}
-	for _, transacao := range r.transacoes {
-		if transacao.Coordenada && transacao.Estado == EstadoConfirmada && transacao.ReservaID == idReserva {
-			r.mu.RUnlock()
-			return fmt.Errorf("reserva %d pertence a uma transacao distribuida %s; cancelamento parcial foi bloqueado", idReserva, transacao.ID)
+	if !permitirCoordenada {
+		for _, transacao := range r.transacoes {
+			if transacao.Coordenada && transacao.Estado == EstadoConfirmada && transacao.ReservaID == idReserva {
+				r.mu.RUnlock()
+				return fmt.Errorf("reserva %d pertence a uma transacao distribuida %s; cancelamento parcial foi bloqueado", idReserva, transacao.ID)
+			}
 		}
 	}
 	itens := append([]dominio.ItemReserva(nil), reservaInicial.Itens...)
@@ -546,10 +603,20 @@ func (r *Repositorio) CancelarReserva(idReserva int, passageiro string) error {
 		return r.alterar(func() error {
 			reserva, existe := r.reservas[chaveReserva]
 			if !existe {
+				if ausenteOK {
+					return nil
+				}
 				return fmt.Errorf("reserva %d nao encontrada", idReserva)
 			}
 			if reserva.Passageiro != passageiro {
 				return fmt.Errorf("acesso negado: voce nao tem permissao para cancelar a reserva %d", idReserva)
+			}
+			if !permitirCoordenada {
+				for _, transacao := range r.transacoes {
+					if transacao.Coordenada && transacao.Estado == EstadoConfirmada && transacao.ReservaID == idReserva {
+						return fmt.Errorf("reserva %d pertence a uma transacao distribuida %s; cancelamento parcial foi bloqueado", idReserva, transacao.ID)
+					}
+				}
 			}
 			for _, item := range reserva.Itens {
 				chave := strconv.Itoa(item.CaronaID)
@@ -561,6 +628,13 @@ func (r *Repositorio) CancelarReserva(idReserva int, passageiro string) error {
 			return nil
 		})
 	})
+}
+
+// CancelarReservaSeExistir remove uma reserva preparada por uma transação
+// distribuída. Só deve ser chamada pelo endpoint de participante após o
+// coordenador validar o ID da transação e o passageiro; repetir é seguro.
+func (r *Repositorio) CancelarReservaSeExistir(idReserva int, passageiro string) error {
+	return r.cancelarReservaInterna(idReserva, passageiro, true, true)
 }
 
 // CadastrarUsuario persiste somente o hash da senha, nunca a senha original.

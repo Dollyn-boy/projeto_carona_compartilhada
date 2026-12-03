@@ -40,6 +40,7 @@ type ParticipanteCoordenacao struct {
 	Confirmado         bool               `json:"confirmado"`
 	AbortoTentado      bool               `json:"aborto_tentado"`
 	Abortado           bool               `json:"abortado"`
+	Cancelado          bool               `json:"cancelado,omitempty"`
 	ReservaID          int                `json:"reserva_id,omitempty"`
 	UltimoErro         string             `json:"ultimo_erro,omitempty"`
 }
@@ -47,16 +48,18 @@ type ParticipanteCoordenacao struct {
 // TransacaoCoordenada é o log durável da empresa que coordena UMA reserva.
 // A empresa coordenadora pode mudar de uma transação para a próxima.
 type TransacaoCoordenada struct {
-	ID                string                    `json:"id"`
-	ChaveIdempotencia string                    `json:"chave_idempotencia,omitempty"`
-	Passageiro        string                    `json:"passageiro"`
-	Itinerario        dominio.Itinerario        `json:"itinerario"`
-	Participantes     []ParticipanteCoordenacao `json:"participantes"`
-	Estado            EstadoCoordenacao         `json:"estado"`
-	Decisao           DecisaoCoordenacao        `json:"decisao"`
-	Motivo            string                    `json:"motivo,omitempty"`
-	CriadaEm          time.Time                 `json:"criada_em"`
-	AtualizadaEm      time.Time                 `json:"atualizada_em"`
+	ID                   string                    `json:"id"`
+	ChaveIdempotencia    string                    `json:"chave_idempotencia,omitempty"`
+	Passageiro           string                    `json:"passageiro"`
+	Itinerario           dominio.Itinerario        `json:"itinerario"`
+	Participantes        []ParticipanteCoordenacao `json:"participantes"`
+	Estado               EstadoCoordenacao         `json:"estado"`
+	Decisao              DecisaoCoordenacao        `json:"decisao"`
+	CancelamentoIniciado bool                      `json:"cancelamento_iniciado,omitempty"`
+	Cancelada            bool                      `json:"cancelada,omitempty"`
+	Motivo               string                    `json:"motivo,omitempty"`
+	CriadaEm             time.Time                 `json:"criada_em"`
+	AtualizadaEm         time.Time                 `json:"atualizada_em"`
 }
 
 var ErrIdempotenciaConflitante = errors.New("chave de idempotencia reutilizada com outros dados")
@@ -137,7 +140,7 @@ func (r *Repositorio) ListarTransacoesCoordenadasPendentes() []TransacaoCoordena
 	defer r.mu.RUnlock()
 	resultado := make([]TransacaoCoordenada, 0)
 	for _, tx := range r.transacoesCoordenadas {
-		if tx.Estado != CoordenacaoConcluida {
+		if tx.Estado != CoordenacaoConcluida || (tx.CancelamentoIniciado && !tx.Cancelada) {
 			resultado = append(resultado, clonarTransacaoCoordenada(*tx))
 		}
 	}
@@ -158,7 +161,7 @@ func (r *Repositorio) ListarTransacoesCoordenadasDoPassageiro(passageiro string)
 	defer r.mu.RUnlock()
 	resultado := make([]TransacaoCoordenada, 0)
 	for _, tx := range r.transacoesCoordenadas {
-		if tx.Passageiro == passageiro && tx.Decisao == DecisaoConfirmar && tx.Estado == CoordenacaoConcluida {
+		if tx.Passageiro == passageiro && tx.Decisao == DecisaoConfirmar && tx.Estado == CoordenacaoConcluida && !tx.Cancelada {
 			resultado = append(resultado, clonarTransacaoCoordenada(*tx))
 		}
 	}
@@ -176,6 +179,70 @@ func (r *Repositorio) GerarIDTransacao() (string, error) {
 		return nil
 	})
 	return id, err
+}
+
+// IniciarCancelamentoCoordenado persiste a intenção antes de remover assentos.
+// Assim, a rotina de recuperação pode continuar a saga depois de um reinício.
+func (r *Repositorio) IniciarCancelamentoCoordenado(id string) error {
+	return r.alterar(func() error {
+		tx, err := r.transacaoCoordenadaLocked(id)
+		if err != nil {
+			return err
+		}
+		if tx.Decisao != DecisaoConfirmar || tx.Estado != CoordenacaoConcluida {
+			return fmt.Errorf("transacao %s nao esta confirmada", id)
+		}
+		if tx.Cancelada {
+			return nil
+		}
+		tx.CancelamentoIniciado = true
+		tx.AtualizadaEm = time.Now().UTC()
+		return nil
+	})
+}
+
+// RegistrarParticipanteCancelado grava cada ACK de cancelamento remoto/local.
+// A repetição do mesmo ACK é segura.
+func (r *Repositorio) RegistrarParticipanteCancelado(id, empresaID string) error {
+	return r.alterar(func() error {
+		tx, err := r.transacaoCoordenadaLocked(id)
+		if err != nil {
+			return err
+		}
+		if !tx.CancelamentoIniciado || tx.Cancelada {
+			return fmt.Errorf("cancelamento da transacao %s nao esta ativo", id)
+		}
+		for i := range tx.Participantes {
+			if tx.Participantes[i].EmpresaID == empresaID {
+				tx.Participantes[i].Cancelado = true
+				tx.AtualizadaEm = time.Now().UTC()
+				return nil
+			}
+		}
+		return fmt.Errorf("empresa %s nao participa da transacao %s", empresaID, id)
+	})
+}
+
+// MarcarTransacaoCoordenadaCancelada registra que todas as partes operacionais
+// e o reembolso financeiro foram concluídos.
+func (r *Repositorio) MarcarTransacaoCoordenadaCancelada(id string) error {
+	return r.alterar(func() error {
+		tx, err := r.transacaoCoordenadaLocked(id)
+		if err != nil {
+			return err
+		}
+		if tx.Decisao != DecisaoConfirmar || tx.Estado != CoordenacaoConcluida || !tx.CancelamentoIniciado {
+			return fmt.Errorf("transacao %s nao possui cancelamento iniciado", id)
+		}
+		for _, participante := range tx.Participantes {
+			if !participante.Cancelado {
+				return fmt.Errorf("cancelamento da empresa %s ainda nao foi confirmado", participante.EmpresaID)
+			}
+		}
+		tx.Cancelada = true
+		tx.AtualizadaEm = time.Now().UTC()
+		return nil
+	})
 }
 
 func normalizarPrefixoID(valor string) string {

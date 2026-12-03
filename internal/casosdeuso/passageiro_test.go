@@ -121,7 +121,8 @@ func TestConfirmarReservaTCPIdempotenteEConsultaPartesDistribuidas(t *testing.T)
 		t.Fatal("consulta deveria informar o ID global da transacao")
 	}
 
-	// O cancelamento parcial é recusado: não pode liberar somente o trecho A.
+	// O cancelamento usa o ID global da transação e deve remover os
+	// participantes nas duas empresas, nunca apenas o trecho local.
 	cancelarDados, _ := json.Marshal(protocolo.CancelarReservaDados{
 		IDReserva:   resultado1.Reservas[0].ID,
 		EmpresaID:   resultado1.Reservas[0].EmpresaID,
@@ -130,13 +131,21 @@ func TestConfirmarReservaTCPIdempotenteEConsultaPartesDistribuidas(t *testing.T)
 	cancelamento := DespacharComBusca(repoA, sessao, protocolo.Requisicao{
 		Tipo: "cancelar_reserva", IDRequisicao: "cancelar-001", Dados: cancelarDados,
 	}, busca)
-	if cancelamento.Status != "erro" {
-		t.Fatal("cancelamento parcial de itinerario distribuido deveria ser bloqueado")
+	if cancelamento.Status != "ok" {
+		t.Fatalf("cancelamento distribuido falhou: %s", cancelamento.Motivo)
 	}
 	reservasA, _ = repoA.ConsultarReservas("ana")
 	reservasB, _ = repoB.ConsultarReservas("ana")
-	if len(reservasA) != 1 || len(reservasB) != 1 {
-		t.Fatalf("tentativa de cancelamento parcial alterou dados: A=%d B=%d", len(reservasA), len(reservasB))
+	if len(reservasA) != 0 || len(reservasB) != 0 {
+		t.Fatalf("cancelamento distribuido não removeu todos os participantes: A=%d B=%d", len(reservasA), len(reservasB))
+	}
+
+	// Repetir o cancelamento global deve ser idempotente.
+	repeticaoCancelamento := DespacharComBusca(repoA, sessao, protocolo.Requisicao{
+		Tipo: "cancelar_reserva", IDRequisicao: "cancelar-002", Dados: cancelarDados,
+	}, busca)
+	if repeticaoCancelamento.Status != "ok" {
+		t.Fatalf("repeticao do cancelamento falhou: %s", repeticaoCancelamento.Motivo)
 	}
 
 }

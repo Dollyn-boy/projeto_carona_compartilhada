@@ -25,6 +25,7 @@ import (
 	"vaijunto/internal/casosdeuso"
 	"vaijunto/internal/consorcio"
 	"vaijunto/internal/estado"
+	ledgerdomain "vaijunto/internal/ledger"
 	"vaijunto/internal/protocolo"
 )
 
@@ -164,7 +165,19 @@ func IniciarComBuscaContext(
 	repo *estado.Repositorio,
 	busca *consorcio.BuscaDistribuida,
 ) error {
-	return iniciarComWorkersEBusca(ctx, endereco, repo, workersPadrao, filaPadrao, busca)
+	return iniciarComWorkersEBusca(ctx, endereco, repo, workersPadrao, filaPadrao, busca, nil)
+}
+
+// IniciarComBuscaEFinanceiroContext inicia o servidor TCP com busca distribuída
+// e serviço financeiro opcional.
+func IniciarComBuscaEFinanceiroContext(
+	ctx context.Context,
+	endereco string,
+	repo *estado.Repositorio,
+	busca *consorcio.BuscaDistribuida,
+	financeiro *ledgerdomain.Service,
+) error {
+	return iniciarComWorkersEBusca(ctx, endereco, repo, workersPadrao, filaPadrao, busca, financeiro)
 }
 
 // IniciarComWorkers mantém a inicialização com quantidade configurável de workers.
@@ -185,7 +198,7 @@ func IniciarComWorkersContext(
 	numeroWorkers int,
 	capacidadeFila int,
 ) error {
-	return iniciarComWorkersEBusca(ctx, endereco, repo, numeroWorkers, capacidadeFila, nil)
+	return iniciarComWorkersEBusca(ctx, endereco, repo, numeroWorkers, capacidadeFila, nil, nil)
 }
 
 // iniciarComWorkersEBusca contém a implementação compartilhada pelas formas
@@ -198,6 +211,7 @@ func iniciarComWorkersEBusca(
 	numeroWorkers int,
 	capacidadeFila int,
 	busca *consorcio.BuscaDistribuida,
+	financeiro *ledgerdomain.Service,
 ) error {
 	if ctx == nil {
 		return fmt.Errorf("contexto nao pode ser nil")
@@ -262,7 +276,7 @@ func iniciarComWorkersEBusca(
 				delete(conexoes, conn)
 				conexoesMu.Unlock()
 			}()
-			tratarConexao(conn, repo, pool, busca)
+			tratarConexaoComFinanceiro(conn, repo, pool, busca, financeiro)
 		}(conn)
 	}
 
@@ -281,11 +295,16 @@ func iniciarComWorkersEBusca(
 
 // tratarConexao administra uma conexao TCP durante o tempo em que estiver aberta.
 // Enfileira cada requisicao recebida para o pool de workers e envia a resposta de volta ao cliente.
-func tratarConexao(
+func tratarConexao(conn net.Conn, repo *estado.Repositorio, pool *workerPool, busca *consorcio.BuscaDistribuida) {
+	tratarConexaoComFinanceiro(conn, repo, pool, busca, nil)
+}
+
+func tratarConexaoComFinanceiro(
 	conn net.Conn,
 	repo *estado.Repositorio,
 	pool *workerPool,
 	busca *consorcio.BuscaDistribuida,
+	financeiro *ledgerdomain.Service,
 ) {
 	defer conn.Close() // Ao sair deste metodo, encerra o socket do cliente.
 
@@ -352,19 +371,12 @@ func tratarConexao(
 			// chamar o repositorio para consultar ou modificar os dados.
 			var resposta protocolo.Resposta
 
-			if busca != nil {
-				resposta = casosdeuso.DespacharComBusca(
-					repo,
-					sessao,
-					req,
-					busca,
-				)
+			if financeiro != nil {
+				resposta = casosdeuso.DespacharComServicos(repo, sessao, req, busca, financeiro)
+			} else if busca != nil {
+				resposta = casosdeuso.DespacharComBusca(repo, sessao, req, busca)
 			} else {
-				resposta = casosdeuso.Despachar(
-					repo,
-					sessao,
-					req,
-				)
+				resposta = casosdeuso.Despachar(repo, sessao, req)
 			}
 
 			// Depois de processar, o worker envia a resposta pela mesma conexao.

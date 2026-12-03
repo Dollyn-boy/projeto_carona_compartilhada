@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,6 +17,8 @@ import (
 	"vaijunto/internal/api"
 	"vaijunto/internal/consorcio"
 	"vaijunto/internal/estado"
+	ledgerdomain "vaijunto/internal/ledger"
+	fabricledger "vaijunto/internal/ledger/fabric"
 	"vaijunto/internal/rede"
 )
 
@@ -68,6 +71,52 @@ func main() {
 	// Servico responsavel pela busca distribuida.
 	busca := consorcio.NovoBuscaDistribuida(repo, peers)
 
+	// O ledger é opcional. Para ativá-lo, compile com -tags fabric e configure
+	// o Gateway, uma chave mestra hexadecimal gerada com openssl rand -hex 32.
+	// O crédito inicial só deve ser usado em uma rede local de demonstração.
+	var financeiro *ledgerdomain.Service
+	var clienteFabric *fabricledger.Client
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("VAIJUNTO_LEDGER_ENABLED")), "1") || strings.EqualFold(strings.TrimSpace(os.Getenv("VAIJUNTO_LEDGER_ENABLED")), "true") {
+		cfg, err := fabricledger.ConfigFromEnv()
+		if err != nil {
+			log.Fatalf("ledger solicitado, mas Fabric indisponível: %v", err)
+		}
+		clienteFabric, err = fabricledger.NewClient(cfg)
+		if err != nil {
+			log.Fatalf("conectar ao Fabric: %v", err)
+		}
+		defer clienteFabric.Close()
+		adaptador, err := fabricledger.NewFabricLedger(clienteFabric)
+		if err != nil {
+			log.Fatalf("criar adaptador Fabric: %v", err)
+		}
+		secret := os.Getenv("VAIJUNTO_WALLET_MASTER_KEY")
+		vaultPath := strings.TrimSpace(os.Getenv("VAIJUNTO_WALLET_VAULT"))
+		if vaultPath == "" {
+			vaultPath = filepath.Join(filepath.Dir(arquivo), "carteiras.enc")
+		}
+		vault, err := ledgerdomain.NewWalletVault(vaultPath, secret)
+		if err != nil {
+			log.Fatalf("configurar cofre de carteiras: %v", err)
+		}
+		rate, err := strconv.ParseInt(envOrDefaultServer("VAIJUNTO_BRL_POR_VJC_CENTAVOS", "100"), 10, 64)
+		if err != nil || rate <= 0 {
+			log.Fatalf("VAIJUNTO_BRL_POR_VJC_CENTAVOS deve ser inteiro positivo")
+		}
+		initial, err := strconv.ParseInt(envOrDefaultServer("VAIJUNTO_LEDGER_CREDITO_INICIAL", "0"), 10, 64)
+		if err != nil || initial < 0 {
+			log.Fatalf("VAIJUNTO_LEDGER_CREDITO_INICIAL deve ser inteiro nao negativo")
+		}
+		financeiro, err = ledgerdomain.NewService(adaptador, vault, repo, ledgerdomain.ServiceConfig{
+			EmpresaID: empresaID, BRLCentavosPorVJC: rate, CreditoInicial: ledgerdomain.Quantia(initial),
+		})
+		if err != nil {
+			log.Fatalf("configurar serviço financeiro: %v", err)
+		}
+		busca.Coordenador.Financeiro = financeiro
+		log.Printf("ledger Fabric habilitado; conversao: %d centavos BRL por VJC; cofre=%s", rate, vaultPath)
+	}
+
 	// Recupera coordenacoes pendentes do arquivo JSON e continua tentando
 	// entregar decisoes duraveis enquanto os peers estiverem indisponiveis.
 	ctx, cancelar := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -88,7 +137,7 @@ func main() {
 	}()
 	go func() {
 		log.Printf("empresa=%s; servidor TCP escutando em %s", empresaID, enderecoTCP)
-		erros <- rede.IniciarComBuscaContext(ctx, enderecoTCP, repo, busca)
+		erros <- rede.IniciarComBuscaEFinanceiroContext(ctx, enderecoTCP, repo, busca, financeiro)
 	}()
 
 	var erroServidor error
@@ -148,6 +197,13 @@ func executarRecuperacao(ctx context.Context, coordenador *consorcio.Coordenador
 			tentar()
 		}
 	}
+}
+
+func envOrDefaultServer(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
 }
 
 // carregarPeers interpreta:

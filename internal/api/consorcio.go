@@ -67,6 +67,7 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/transacoes/{id}/preparar", s.prepararTransacao)
 	mux.HandleFunc("POST /v1/transacoes/{id}/confirmar", s.confirmarTransacao)
 	mux.HandleFunc("POST /v1/transacoes/{id}/abortar", s.abortarTransacao)
+	mux.HandleFunc("POST /v1/transacoes/{id}/cancelar", s.cancelarReservaCoordenada)
 	mux.HandleFunc("GET /v1/transacoes/{id}", s.consultarTransacao)
 
 	return mux
@@ -184,11 +185,13 @@ func (s *Servidor) trechos(w http.ResponseWriter, r *http.Request) {
 
 		resposta.Trechos = append(resposta.Trechos, protocolo.TrechoDisponivelDados{
 			Trecho: protocolo.TrechoDados{
-				EmpresaID: t.EmpresaID,
-				IDCarona:  t.IDCarona,
-				Indice:    t.Indice,
-				Origem:    string(t.Origem),
-				Destino:   string(t.Destino),
+				EmpresaID:         t.EmpresaID,
+				IDCarona:          t.IDCarona,
+				Indice:            t.Indice,
+				Origem:            string(t.Origem),
+				Destino:           string(t.Destino),
+				Motorista:         t.Motorista,
+				CarteiraMotorista: t.CarteiraMotorista,
 			},
 			AssentosDisponiveis: aresta.AssentosDisponiveis,
 			Preco:               t.Preco,
@@ -254,6 +257,7 @@ func (s *Servidor) prepararTransacao(w http.ResponseWriter, r *http.Request) {
 		TransacaoID: id,
 		EmpresaID:   s.empresaID,
 		Estado:      string(transacao.Estado),
+		Trechos:     itinerarioParaDadosAPI(transacao.Itinerario),
 	})
 }
 
@@ -305,6 +309,47 @@ func (s *Servidor) abortarTransacao(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Servidor) cancelarReservaCoordenada(w http.ResponseWriter, r *http.Request) {
+	if s.transacoes == nil {
+		escreverErro(w, http.StatusServiceUnavailable, "operacoes de transacao nao estao disponiveis")
+		return
+	}
+	if !s.autorizarCoordenadora(w, r) {
+		return
+	}
+	var dados protocolo.CancelarReservaCoordenadaDados
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&dados); err != nil {
+		escreverErro(w, http.StatusBadRequest, "corpo JSON invalido: "+err.Error())
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if dados.ReservaID <= 0 || strings.TrimSpace(dados.Passageiro) == "" {
+		escreverErro(w, http.StatusBadRequest, "reserva e passageiro obrigatorios")
+		return
+	}
+	transacao, err := s.transacoes.ConsultarTransacao(id)
+	if err != nil {
+		escreverErro(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if transacao.Passageiro != dados.Passageiro || transacao.ReservaID != dados.ReservaID || transacao.Estado != estado.EstadoConfirmada {
+		escreverErro(w, http.StatusConflict, "transacao/reserva nao corresponde ao passageiro ou nao esta confirmada")
+		return
+	}
+	cancelador, ok := s.repo.(interface{ CancelarReservaSeExistir(int, string) error })
+	if !ok {
+		escreverErro(w, http.StatusServiceUnavailable, "repositorio nao oferece cancelamento idempotente")
+		return
+	}
+	if err := cancelador.CancelarReservaSeExistir(dados.ReservaID, dados.Passageiro); err != nil {
+		escreverErro(w, http.StatusConflict, err.Error())
+		return
+	}
+	escreverJSON(w, http.StatusOK, protocolo.TransacaoParticipanteResposta{
+		TransacaoID: id, EmpresaID: s.empresaID, Estado: "CANCELADA", ReservaID: dados.ReservaID,
+	})
+}
+
 func (s *Servidor) consultarTransacao(w http.ResponseWriter, r *http.Request) {
 	if s.transacoes == nil {
 		escreverErro(w, http.StatusServiceUnavailable, "operacoes de transacao nao estao disponiveis")
@@ -330,6 +375,18 @@ func (s *Servidor) consultarTransacao(w http.ResponseWriter, r *http.Request) {
 		Estado:      string(transacao.Estado),
 		ReservaID:   transacao.ReservaID,
 	})
+}
+
+func itinerarioParaDadosAPI(it dominio.Itinerario) []protocolo.TrechoDados {
+	resultado := make([]protocolo.TrechoDados, len(it.Passos))
+	for i, trecho := range it.Passos {
+		resultado[i] = protocolo.TrechoDados{
+			EmpresaID: trecho.EmpresaID, IDCarona: trecho.IDCarona, Indice: trecho.Indice,
+			Origem: string(trecho.Origem), Destino: string(trecho.Destino), Preco: trecho.Preco,
+			Motorista: trecho.Motorista, CarteiraMotorista: trecho.CarteiraMotorista,
+		}
+	}
+	return resultado
 }
 
 func escreverJSON(w http.ResponseWriter, status int, valor any) {

@@ -1,439 +1,341 @@
+//go:build fabric
+
 package fabric
 
 import (
-	"fmt"
+	"context"
+	"encoding/hex"
+	"encoding/json"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
-	domain "vaijunto/internal/ledger"
+	ledgerdomain "vaijunto/internal/ledger"
 )
 
 func TestFabricLedgerIntegration(t *testing.T) {
 	if os.Getenv("VAIJUNTO_LEDGER_INTEGRATION") != "1" {
 		t.Skip("defina VAIJUNTO_LEDGER_INTEGRATION=1 para testar a rede Fabric")
 	}
-
 	cfg, err := ConfigFromEnv()
 	if err != nil {
-		t.Fatalf("erro ao carregar configuração: %v", err)
+		t.Fatal(err)
 	}
-
-	client, err := New(cfg)
+	client, err := NewClient(cfg)
 	if err != nil {
-		t.Fatalf("erro ao conectar ao Fabric: %v", err)
+		t.Fatalf("conexão com Fabric: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {
-			t.Errorf("erro ao fechar Gateway: %v", err)
+			t.Errorf("fechar Gateway: %v", err)
 		}
 	})
+	adapter, err := NewFabricLedger(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
 
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
-
-	createTestWallet := func(name string) (string, *Signer) {
+	newWallet := func(label string) (string, *ledgerdomain.Signer) {
 		t.Helper()
-
-		publicKey, privateKey, err := GenerateWalletKeyPair()
+		publicHex, privateHex, err := ledgerdomain.GenerateWalletKeyPair()
 		if err != nil {
-			t.Fatalf("erro ao gerar chave de %s: %v", name, err)
+			t.Fatal(err)
 		}
-
-		signer, err := NewSignerFromHex(privateKey)
+		signer, err := ledgerdomain.NewSignerFromHex(privateHex)
 		if err != nil {
-			t.Fatalf("erro ao criar signer de %s: %v", name, err)
+			t.Fatal(err)
 		}
-
-		address, err := client.CreateWallet(publicKey)
+		publicKey, _ := hex.DecodeString(publicHex)
+		proofHex, err := signer.SignRegisterWallet()
 		if err != nil {
-			t.Fatalf("erro ao criar carteira de %s: %v", name, err)
+			t.Fatal(err)
 		}
-
-		wallet, err := client.GetWallet(address)
+		proof, _ := hex.DecodeString(proofHex)
+		wallet, receipt, err := adapter.RegistrarCarteira(context.Background(), ledgerdomain.CadastroCarteira{ChavePublica: publicKey, AssinaturaPosse: proof})
 		if err != nil {
-			t.Fatalf("erro ao consultar carteira de %s: %v", name, err)
+			t.Fatalf("registrar carteira %s: %v", label, err)
 		}
-		if wallet.Address != address {
-			t.Fatalf("endereço retornado não corresponde ao cadastro de %s", name)
+		if wallet.Endereco == "" || receipt.TxID == "" {
+			t.Fatalf("registro incompleto para %s: wallet=%+v receipt=%+v", label, wallet, receipt)
 		}
-
-		t.Logf("%s: carteira criada: %s", name, address)
-		return address, signer
+		t.Logf("%s: %s", label, wallet.Endereco)
+		return wallet.Endereco, signer
 	}
+	passenger, passengerSigner := newWallet("passageiro")
+	driverA, driverASigner := newWallet("motorista-A")
+	driverB, driverBSigner := newWallet("motorista-B")
 
-	getBalance := func(address string) *Balance {
-		t.Helper()
-
-		balance, err := client.GetBalance(address)
-		if err != nil {
-			t.Fatalf("erro ao consultar saldo de %s: %v", address, err)
-		}
-
-		return balance
+	if _, err := client.SubmitTransaction(context.Background(), "Mint", "mint-"+suffix, passenger, "30000"); err != nil {
+		t.Fatalf("Mint administrativo: %v", err)
 	}
-
-	getNonce := func(address string) uint64 {
-		t.Helper()
-		nonce, err := client.GetNextNonce(address)
-		if err != nil {
-			t.Fatalf("erro ao consultar nonce de %s: %v", address, err)
-		}
-		return nonce
-	}
-
-	createEscrow := func(
-		operationID string,
-		reservationID string,
-		passenger string,
-		signer *Signer,
-		legs []domain.PernaFinanceira,
-		total domain.Quantia,
-	) OperationResult {
-		t.Helper()
-
-		req := domain.BloqueioReserva{
-			IDOperacao: operationID,
-			IDReserva:  reservationID,
-			ValorTotal: total,
-			Pernas:     legs,
-			Autorizacao: domain.AutorizacaoUsuario{
-				Carteira: passenger,
-				Nonce:    getNonce(passenger),
-			},
-		}
-
-		signature, err := signer.SignCreateEscrow(req)
-		if err != nil {
-			t.Fatalf("erro ao assinar criação do escrow: %v", err)
-		}
-		req.Autorizacao.Assinatura = signature
-
-		result, err := client.CreateEscrow(req)
-		if err != nil {
-			t.Fatalf("erro ao criar escrow %s: %v", reservationID, err)
-		}
-		if result.IDOperacao != operationID || result.TxID == "" {
-			t.Fatalf("recibo de criação inválido: %+v", result)
-		}
-		return result
-	}
-
-	confirmSegment := func(
-		operationID string,
-		reservationID string,
-		segmentID string,
-		passenger string,
-		signer *Signer,
-	) (domain.ConfirmacaoTrecho, OperationResult) {
-		t.Helper()
-
-		req := domain.ConfirmacaoTrecho{
-			IDOperacao: operationID,
-			IDReserva:  reservationID,
-			IDTrecho:   segmentID,
-			Autorizacao: domain.AutorizacaoUsuario{
-				Carteira: passenger,
-				Nonce:    getNonce(passenger),
-			},
-		}
-
-		signature, err := signer.SignConfirmacaoTrecho(req)
-		if err != nil {
-			t.Fatalf("erro ao assinar confirmação de %s: %v", segmentID, err)
-		}
-		req.Autorizacao.Assinatura = signature
-
-		result, err := client.SettleEscrowSegment(req)
-		if err != nil {
-			t.Fatalf("erro ao liquidar trecho %s: %v", segmentID, err)
-		}
-		if result.IDOperacao != operationID || result.TxID == "" {
-			t.Fatalf("recibo de liquidação inválido: %+v", result)
-		}
-
-		return req, result
-	}
-
-	// 1. Cria as carteiras de passageiro e motoristas.
-	passenger, passengerSigner := createTestWallet("passageiro")
-	driverA, _ := createTestWallet("motorista A")
-	driverB, _ := createTestWallet("motorista B")
-
-	// 2. Emite créditos para o passageiro.
-	if err := client.Mint("mint-"+suffix, passenger, 30000); err != nil {
-		t.Fatalf("erro ao emitir créditos: %v", err)
-	}
-
-	balance := getBalance(passenger)
-	if balance.Available != 30000 || balance.Locked != 0 {
-		t.Fatalf(
-			"saldo inicial incorreto: disponível=%d bloqueado=%d",
-			balance.Available,
-			balance.Locked,
-		)
-	}
-	t.Log("emissão de 30000 créditos validada")
-
-	// CENÁRIO A: liquidação integral de um itinerário com três pernas.
-	reservationA := "reserva-liquidacao-" + suffix
-	legsA := []domain.PernaFinanceira{
-		{
-			IDTrecho:          "trecho-01",
-			EmpresaID:         "empresa-a",
-			CarteiraMotorista: driverA,
-			Valor:             4000,
-		},
-		{
-			IDTrecho:          "trecho-02",
-			EmpresaID:         "empresa-b",
-			CarteiraMotorista: driverB,
-			Valor:             3000,
-		},
-		{
-			IDTrecho:          "trecho-03",
-			EmpresaID:         "empresa-a",
-			CarteiraMotorista: driverA,
-			Valor:             3000,
-		},
-	}
-
-	createEscrow(
-		"op-criar-"+reservationA,
-		reservationA,
-		passenger,
-		passengerSigner,
-		legsA,
-		10000,
-	)
-
-	balance = getBalance(passenger)
-	if balance.Available != 20000 || balance.Locked != 10000 {
-		t.Fatalf(
-			"saldo incorreto após bloqueio: disponível=%d bloqueado=%d",
-			balance.Available,
-			balance.Locked,
-		)
-	}
-
-	escrowA, err := client.GetEscrow(reservationA)
-	if err != nil {
-		t.Fatalf("erro ao consultar escrow recém-criado: %v", err)
-	}
-	if escrowA.Remaining != 10000 || escrowA.Status != "LOCKED" || len(escrowA.Legs) != 3 {
-		t.Fatalf("estado inicial do escrow incorreto: %+v", escrowA)
-	}
-	t.Log("bloqueio de 10000 créditos e registro das três pernas validados")
-
-	// 3. Conclui o primeiro trecho: motorista A recebe 4000.
-	reqT1, resultT1 := confirmSegment(
-		"op-pagar-"+reservationA+"-trecho-01",
-		reservationA,
-		"trecho-01",
-		passenger,
-		passengerSigner,
-	)
-
-	balanceA := getBalance(driverA)
-	balance = getBalance(passenger)
-	escrowA, err = client.GetEscrow(reservationA)
+	ctx := context.Background()
+	balance, err := adapter.ConsultarSaldo(ctx, passenger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if balanceA.Available != 4000 || balance.Locked != 6000 || escrowA.Remaining != 6000 {
-		t.Fatalf("estado incorreto após T1: motoristaA=%d bloqueado=%d restante=%d",
-			balanceA.Available, balance.Locked, escrowA.Remaining)
+	if balance.Disponivel != 30000 || balance.Bloqueado != 0 {
+		t.Fatalf("saldo inicial: %+v", balance)
 	}
 
-	// 4. Repete exatamente a mesma operação. Deve retornar o recibo original.
-	repeatedT1, err := client.SettleEscrowSegment(reqT1)
-	if err != nil {
-		t.Fatalf("repetição idempotente de T1 falhou: %v", err)
+	// 1) Reserva com duas pernas: nenhuma delas recebe antes de sua conclusão.
+	legs := []ledgerdomain.PernaFinanceira{
+		{IDTrecho: "trecho-A-" + suffix, EmpresaID: "empresa-a", CarteiraMotorista: driverA, Valor: 6000},
+		{IDTrecho: "trecho-B-" + suffix, EmpresaID: "empresa-b", CarteiraMotorista: driverB, Valor: 4000},
 	}
-	if repeatedT1.TxID != resultT1.TxID {
-		t.Fatalf("repetição retornou TxID diferente: original=%s repetido=%s",
-			resultT1.TxID, repeatedT1.TxID)
-	}
-
-	balanceA = getBalance(driverA)
-	escrowA, err = client.GetEscrow(reservationA)
+	nonce, err := getNonce(ctx, client, passenger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if balanceA.Available != 4000 || escrowA.Remaining != 6000 || len(escrowA.Outputs) != 1 {
-		t.Fatalf("repetição de T1 causou alteração financeira duplicada")
-	}
-	t.Log("idempotência da confirmação de trecho validada")
-
-	// 5. Conclui T2: motorista B recebe 3000.
-	confirmSegment(
-		"op-pagar-"+reservationA+"-trecho-02",
-		reservationA,
-		"trecho-02",
-		passenger,
-		passengerSigner,
-	)
-
-	balanceB := getBalance(driverB)
-	balance = getBalance(passenger)
-	escrowA, err = client.GetEscrow(reservationA)
+	reserveID := "reserva-liquidacao-" + suffix
+	createID := "op-criar-" + suffix
+	signature, err := passengerSigner.SignCreateEscrow(createID, reserveID, passenger, 10000, legs, nonce)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if balanceB.Available != 3000 || balance.Locked != 3000 || escrowA.Remaining != 3000 {
-		t.Fatalf("estado incorreto após T2")
+	sigBytes, _ := hex.DecodeString(signature)
+	receipt, err := adapter.BloquearReserva(ctx, ledgerdomain.BloqueioReserva{IDOperacao: createID, IDReserva: reserveID, ValorTotal: 10000, Pernas: legs, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: sigBytes}})
+	if err != nil {
+		t.Fatalf("bloquear reserva: %v", err)
+	}
+	if receipt.TxID == "" {
+		t.Fatalf("bloqueio sem TxID: %+v", receipt)
 	}
 
-	// 6. Conclui T3: motorista A recebe mais 3000.
-	confirmSegment(
-		"op-pagar-"+reservationA+"-trecho-03",
-		reservationA,
-		"trecho-03",
-		passenger,
-		passengerSigner,
-	)
-
-	escrowA, err = client.GetEscrow(reservationA)
+	balance, err = adapter.ConsultarSaldo(ctx, passenger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	balance = getBalance(passenger)
-	balanceA = getBalance(driverA)
-	balanceB = getBalance(driverB)
+	if balance.Disponivel != 20000 || balance.Bloqueado != 10000 {
+		t.Fatalf("saldo após bloqueio: %+v", balance)
+	}
+	balanceA, _ := adapter.ConsultarSaldo(ctx, driverA)
+	balanceB, _ := adapter.ConsultarSaldo(ctx, driverB)
+	if balanceA.Disponivel != 0 || balanceB.Disponivel != 0 {
+		t.Fatal("motorista recebeu antes de concluir seu trecho")
+	}
 
-	if escrowA.Status != "SETTLED" || escrowA.Remaining != 0 {
-		t.Fatalf("escrow deveria estar SETTLED: %+v", escrowA)
+	// Uma carteira que não é a pagadora tenta confirmar: o chaincode deve rejeitar.
+	nonceB, err := getNonce(ctx, client, driverB)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if balance.Locked != 0 || balance.Available != 20000 {
-		t.Fatalf("saldo final do passageiro após liquidação incorreto")
+	wrongID := "op-passageiro-incorreto-" + suffix
+	wrongSig, err := driverBSigner.SignCompleteEscrowLeg(wrongID, reserveID, legs[0].IDTrecho, driverB, nonceB)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if balanceA.Available != 7000 || balanceB.Available != 3000 {
-		t.Fatalf("pagamentos finais incorretos: motoristaA=%d motoristaB=%d",
-			balanceA.Available, balanceB.Available)
+	_, wrongErr := client.SubmitTransaction(ctx, "CompleteEscrowLeg", wrongID, reserveID, legs[0].IDTrecho, driverB, strconv.FormatUint(nonceB, 10), wrongSig)
+	if wrongErr == nil {
+		t.Fatal("chaincode aceitou confirmação por carteira que não é a passageira")
 	}
-	t.Log("liquidação progressiva de três trechos validada")
 
-	// CENÁRIO B: paga uma perna e cancela; o restante volta ao passageiro.
-	reservationB := "reserva-reembolso-" + suffix
-	legsB := []domain.PernaFinanceira{
-		{
-			IDTrecho:          "trecho-04",
-			EmpresaID:         "empresa-a",
-			CarteiraMotorista: driverA,
-			Valor:             2000,
+	// O passageiro confirma a perna A; somente a carteira do motorista A recebe 6000 unidades.
+	nonce, err = getNonce(ctx, client, passenger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeA := "op-concluir-A-" + suffix
+	sigA, err := passengerSigner.SignCompleteEscrowLeg(completeA, reserveID, legs[0].IDTrecho, passenger, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigABytes, _ := hex.DecodeString(sigA)
+	confirmA, err := adapter.ConfirmarTrechoConcluido(ctx, ledgerdomain.ConfirmacaoTrecho{IDOperacao: completeA, IDReserva: reserveID, IDTrecho: legs[0].IDTrecho, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: sigABytes}})
+	if err != nil {
+		t.Fatalf("confirmar trecho A: %v", err)
+	}
+	// Reenviar a mesma requisição com ID/nonce/assinatura idênticos deve retornar o recibo original.
+	retryA, err := adapter.ConfirmarTrechoConcluido(ctx, ledgerdomain.ConfirmacaoTrecho{IDOperacao: completeA, IDReserva: reserveID, IDTrecho: legs[0].IDTrecho, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: sigABytes}})
+	if err != nil {
+		t.Fatalf("retry idempotente do trecho A: %v", err)
+	}
+	if retryA.TxID != confirmA.TxID {
+		t.Fatalf("retry gerou outro TxID: %s / %s", confirmA.TxID, retryA.TxID)
+	}
+	// O mesmo ID não pode ser reaproveitado com outro trecho, mesmo com nova assinatura.
+	changedPayloadSignature, err := passengerSigner.SignCompleteEscrowLeg(completeA, reserveID, legs[1].IDTrecho, passenger, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, changedPayloadErr := client.SubmitTransaction(ctx, "CompleteEscrowLeg", completeA, reserveID, legs[1].IDTrecho, passenger, strconv.FormatUint(nonce, 10), changedPayloadSignature)
+	if changedPayloadErr == nil {
+		t.Fatal("chaincode aceitou reutilização do ID com payload diferente")
+	}
+	balanceA, _ = adapter.ConsultarSaldo(ctx, driverA)
+	balanceB, _ = adapter.ConsultarSaldo(ctx, driverB)
+	if balanceA.Disponivel != 6000 || balanceB.Disponivel != 0 {
+		t.Fatalf("pagamento parcial errado: A=%+v B=%+v", balanceA, balanceB)
+	}
+	escrow, err := adapter.ConsultarEscrow(ctx, reserveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if escrow.Restante != 4000 || escrow.Estado != "PARTIALLY_SETTLED" {
+		t.Fatalf("escrow parcial incorreto: %+v", escrow)
+	}
+
+	// O mesmo passageiro confirma a segunda perna com seu nonce atualizado.
+	nonce, err = getNonce(ctx, client, passenger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeB := "op-concluir-B-" + suffix
+	sigB, err := passengerSigner.SignCompleteEscrowLeg(completeB, reserveID, legs[1].IDTrecho, passenger, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigBBytes, _ := hex.DecodeString(sigB)
+	if _, err := adapter.ConfirmarTrechoConcluido(ctx, ledgerdomain.ConfirmacaoTrecho{IDOperacao: completeB, IDReserva: reserveID, IDTrecho: legs[1].IDTrecho, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: sigBBytes}}); err != nil {
+		t.Fatalf("confirmar trecho B: %v", err)
+	}
+	escrow, err = adapter.ConsultarEscrow(ctx, reserveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if escrow.Estado != "SETTLED" || escrow.Restante != 0 {
+		t.Fatalf("escrow final incorreto: %+v", escrow)
+	}
+
+	// 2) Cancelamento depois de uma perna concluída: paga a perna feita e
+	// devolve ao passageiro todo o restante, sem multa ou retenção.
+	cancelLegs := []ledgerdomain.PernaFinanceira{
+		{IDTrecho: "trecho-cancelado-A-" + suffix, EmpresaID: "empresa-a", CarteiraMotorista: driverA, Valor: 2000},
+		{IDTrecho: "trecho-cancelado-B-" + suffix, EmpresaID: "empresa-b", CarteiraMotorista: driverB, Valor: 3000},
+	}
+	nonce, err = getNonce(ctx, client, passenger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelReserveID := "reserva-cancelada-" + suffix
+	cancelCreateID := "op-criar-cancelada-" + suffix
+	cancelCreateSig, err := passengerSigner.SignCreateEscrow(cancelCreateID, cancelReserveID, passenger, 5000, cancelLegs, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCreateSigBytes, _ := hex.DecodeString(cancelCreateSig)
+	if _, err := adapter.BloquearReserva(ctx, ledgerdomain.BloqueioReserva{IDOperacao: cancelCreateID, IDReserva: cancelReserveID, ValorTotal: 5000, Pernas: cancelLegs, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: cancelCreateSigBytes}}); err != nil {
+		t.Fatalf("criar escrow cancelável: %v", err)
+	}
+
+	nonce, err = getNonce(ctx, client, passenger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCompleteID := "op-concluir-cancel-A-" + suffix
+	cancelCompleteSig, err := passengerSigner.SignCompleteEscrowLeg(cancelCompleteID, cancelReserveID, cancelLegs[0].IDTrecho, passenger, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCompleteSigBytes, _ := hex.DecodeString(cancelCompleteSig)
+	if _, err := adapter.ConfirmarTrechoConcluido(ctx, ledgerdomain.ConfirmacaoTrecho{IDOperacao: cancelCompleteID, IDReserva: cancelReserveID, IDTrecho: cancelLegs[0].IDTrecho, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: cancelCompleteSigBytes}}); err != nil {
+		t.Fatalf("concluir primeiro trecho antes de cancelar: %v", err)
+	}
+
+	nonce, err = getNonce(ctx, client, passenger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refundID := "op-reembolso-" + suffix
+	refundSignature, err := passengerSigner.SignRefundEscrow(refundID, cancelReserveID, passenger, nonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refundBytes, _ := hex.DecodeString(refundSignature)
+	refundReceipt, err := adapter.CancelarReserva(ctx, ledgerdomain.CancelamentoReserva{IDOperacao: refundID, IDReserva: cancelReserveID, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: refundBytes}})
+	if err != nil {
+		t.Fatalf("reembolsar restante: %v", err)
+	}
+	refundRetry, err := adapter.CancelarReserva(ctx, ledgerdomain.CancelamentoReserva{IDOperacao: refundID, IDReserva: cancelReserveID, Autorizacao: ledgerdomain.AutorizacaoUsuario{Carteira: passenger, Nonce: nonce, Assinatura: refundBytes}})
+	if err != nil {
+		t.Fatalf("retry de reembolso: %v", err)
+	}
+	if refundRetry.TxID != refundReceipt.TxID {
+		t.Fatal("reembolso repetido não foi idempotente")
+	}
+	cancelled, err := adapter.ConsultarEscrow(ctx, cancelReserveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Estado != "CANCELLED" || cancelled.Restante != 0 || cancelled.Reembolsado != 3000 {
+		t.Fatalf("cancelamento não devolveu restante: %+v", cancelled)
+	}
+	balance, err = adapter.ConsultarSaldo(ctx, passenger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if balance.Disponivel != 18000 || balance.Bloqueado != 0 {
+		t.Fatalf("saldo do passageiro após reembolso: %+v; esperado disponível=18000 e bloqueado=0", balance)
+	}
+	balanceA, err = adapter.ConsultarSaldo(ctx, driverA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	balanceB, err = adapter.ConsultarSaldo(ctx, driverB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if balanceA.Disponivel != 8000 || balanceB.Disponivel != 4000 {
+		t.Fatalf("pagamentos anteriores foram alterados pelo cancelamento: A=%+v B=%+v", balanceA, balanceB)
+	}
+
+	// 3) Transferência comum assinada, com nonce e idempotência.
+	transferNonce, err := getNonce(ctx, client, driverA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transferID := "op-transferencia-A-B-" + suffix
+	transferSignature, err := driverASigner.SignTransfer(transferID, driverA, driverB, 500, transferNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transferBytes, _ := hex.DecodeString(transferSignature)
+	transferRequest := ledgerdomain.Transferencia{
+		IDOperacao: transferID,
+		Destino:    driverB,
+		Valor:      500,
+		Autorizacao: ledgerdomain.AutorizacaoUsuario{
+			Carteira: driverA, Nonce: transferNonce, Assinatura: transferBytes,
 		},
-		{
-			IDTrecho:          "trecho-05",
-			EmpresaID:         "empresa-b",
-			CarteiraMotorista: driverB,
-			Valor:             3000,
-		},
 	}
-
-	createEscrow(
-		"op-criar-"+reservationB,
-		reservationB,
-		passenger,
-		passengerSigner,
-		legsB,
-		5000,
-	)
-
-	balance = getBalance(passenger)
-	if balance.Available != 15000 || balance.Locked != 5000 {
-		t.Fatalf("saldo incorreto após segundo bloqueio")
+	transferReceipt, err := adapter.Transferir(ctx, transferRequest)
+	if err != nil {
+		t.Fatalf("transferência assinada: %v", err)
 	}
-
-	// Conclui apenas T4. O motorista A recebe 2000.
-	confirmSegment(
-		"op-pagar-"+reservationB+"-trecho-04",
-		reservationB,
-		"trecho-04",
-		passenger,
-		passengerSigner,
-	)
-
-	escrowB, err := client.GetEscrow(reservationB)
+	transferRetry, err := adapter.Transferir(ctx, transferRequest)
+	if err != nil {
+		t.Fatalf("retry idempotente da transferência: %v", err)
+	}
+	if transferReceipt.TxID == "" || transferRetry.TxID != transferReceipt.TxID {
+		t.Fatalf("recibo de transferência inconsistente: primeiro=%+v retry=%+v", transferReceipt, transferRetry)
+	}
+	balanceA, err = adapter.ConsultarSaldo(ctx, driverA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if escrowB.Remaining != 3000 || escrowB.Status != "LOCKED" {
-		t.Fatalf("saldo restante incorreto antes do cancelamento: %+v", escrowB)
-	}
-
-	// Cancela a reserva. Somente os 3000 ainda bloqueados serão devolvidos.
-	cancelReq := domain.CancelamentoReserva{
-		IDOperacao:   "op-cancelar-" + reservationB,
-		IDReserva:    reservationB,
-		CodigoMotivo: "CANCELAMENTO_TESTE",
-		Autorizacao: domain.AutorizacaoUsuario{
-			Carteira: passenger,
-			Nonce:    getNonce(passenger),
-		},
-	}
-
-	cancelSignature, err := passengerSigner.SignCancelamentoReserva(cancelReq)
-	if err != nil {
-		t.Fatalf("erro ao assinar cancelamento: %v", err)
-	}
-	cancelReq.Autorizacao.Assinatura = cancelSignature
-
-	cancelResult, err := client.RefundEscrow(cancelReq)
-	if err != nil {
-		t.Fatalf("erro ao cancelar e reembolsar: %v", err)
-	}
-	if cancelResult.IDOperacao != cancelReq.IDOperacao || cancelResult.TxID == "" {
-		t.Fatalf("recibo de cancelamento inválido: %+v", cancelResult)
-	}
-
-	escrowB, err = client.GetEscrow(reservationB)
+	balanceB, err = adapter.ConsultarSaldo(ctx, driverB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	balance = getBalance(passenger)
-	balanceA = getBalance(driverA)
-	balanceB = getBalance(driverB)
-
-	if escrowB.Status != "REFUNDED" || escrowB.Remaining != 0 {
-		t.Fatalf("escrow deveria estar REFUNDED: %+v", escrowB)
+	if balanceA.Disponivel != 7500 || balanceB.Disponivel != 4500 {
+		t.Fatalf("saldos após transferência incorretos: A=%+v B=%+v", balanceA, balanceB)
 	}
-	if balance.Available != 18000 || balance.Locked != 0 {
-		t.Fatalf("reembolso do saldo restante incorreto: disponível=%d bloqueado=%d",
-			balance.Available, balance.Locked)
+	history, err := adapter.ConsultarHistorico(ctx, ledgerdomain.ConsultaHistorico{Carteira: driverA, Limite: 20})
+	if err != nil {
+		t.Fatalf("consultar histórico: %v", err)
 	}
-	if balanceA.Available != 9000 || balanceB.Available != 3000 {
-		t.Fatalf("o reembolso alterou pagamentos anteriores ou distribuiu valor indevido")
-	}
-	if len(escrowB.Outputs) != 1 || escrowB.Outputs[0].IDTrecho != "trecho-04" {
-		t.Fatalf("histórico de pagamentos do escrow reembolsado incorreto: %+v", escrowB.Outputs)
-	}
-	t.Log("cancelamento com reembolso apenas do saldo restante validado")
-
-	// 7. Preserva também a validação da transferência assinada já existente.
-	if err := client.Transfer(
-		passengerSigner,
-		"transfer-"+suffix,
-		passenger,
-		driverA,
-		2000,
-		getNonce(passenger),
-	); err != nil {
-		t.Fatalf("erro ao executar transferência: %v", err)
+	if len(history) == 0 {
+		t.Fatal("histórico da carteira deveria conter versões")
 	}
 
-	balance = getBalance(passenger)
-	balanceA = getBalance(driverA)
-	balanceB = getBalance(driverB)
+	t.Log("MVP Fabric validado: cadastro PoP, Mint de laboratório, transferência assinada, escrow multi-perna, pagamento incremental, idempotência, reembolso e histórico")
+}
 
-	if balance.Available != 16000 || balance.Locked != 0 {
-		t.Fatalf("saldo final incorreto do passageiro: disponível=%d bloqueado=%d",
-			balance.Available, balance.Locked)
+func getNonce(ctx context.Context, client GatewayClient, address string) (uint64, error) {
+	data, err := client.EvaluateTransaction(ctx, "GetNextNonce", address)
+	if err != nil {
+		return 0, err
 	}
-	if balanceA.Available != 11000 {
-		t.Fatalf("saldo final incorreto do motorista A: %d", balanceA.Available)
-	}
-	if balanceB.Available != 3000 {
-		t.Fatalf("saldo final incorreto do motorista B: %d", balanceB.Available)
-	}
-
-	t.Log("transferência e saldos finais validados")
+	return strconv.ParseUint(string(data), 10, 64)
 }

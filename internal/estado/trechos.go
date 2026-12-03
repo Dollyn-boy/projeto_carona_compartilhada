@@ -54,6 +54,10 @@ func (r *Repositorio) ListarTrechosDisponiveis(
 		)
 
 		for _, trecho := range trechos {
+			trecho.Motorista = carona.Motorista
+			if usuario, ok := r.usuarios[carona.Motorista]; ok {
+				trecho.CarteiraMotorista = usuario.Carteira
+			}
 			indice := trecho.Indice
 
 			if indice < 0 || indice >= len(assentosLivres) {

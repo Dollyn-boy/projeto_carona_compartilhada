@@ -1,12 +1,14 @@
 package casosdeuso
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 
 	"vaijunto/internal/consorcio"
 	"vaijunto/internal/dominio"
 	"vaijunto/internal/estado"
+	ledgerdomain "vaijunto/internal/ledger"
 	"vaijunto/internal/protocolo"
 )
 
@@ -20,7 +22,7 @@ func Despachar(
 	sessao *Sessao,
 	req protocolo.Requisicao,
 ) protocolo.Resposta {
-	return despachar(repo, sessao, req, nil)
+	return despachar(repo, sessao, req, nil, nil)
 }
 
 // DespacharComBusca encaminha as requisições para o dispatcher,
@@ -31,7 +33,19 @@ func DespacharComBusca(
 	req protocolo.Requisicao,
 	busca *consorcio.BuscaDistribuida,
 ) protocolo.Resposta {
-	return despachar(repo, sessao, req, busca)
+	return despachar(repo, sessao, req, busca, nil)
+}
+
+// DespacharComServicos habilita o ledger financeiro sem acoplar o protocolo
+// TCP ao SDK do Hyperledger Fabric.
+func DespacharComServicos(
+	repo *estado.Repositorio,
+	sessao *Sessao,
+	req protocolo.Requisicao,
+	busca *consorcio.BuscaDistribuida,
+	financeiro *ledgerdomain.Service,
+) protocolo.Resposta {
+	return despachar(repo, sessao, req, busca, financeiro)
 }
 
 // despachar centraliza o roteamento das operações.
@@ -42,6 +56,7 @@ func despachar(
 	sessao *Sessao,
 	req protocolo.Requisicao,
 	busca *consorcio.BuscaDistribuida,
+	financeiro *ledgerdomain.Service,
 ) protocolo.Resposta {
 	limiteInatividade := 30 * time.Minute
 
@@ -70,10 +85,10 @@ func despachar(
 		return tratarPing(req)
 
 	case "cadastro":
-		return tratarCadastro(repo, sessao, req)
+		return tratarCadastro(repo, sessao, req, financeiro)
 
 	case "login":
-		return tratarLogin(repo, sessao, req)
+		return tratarLogin(repo, sessao, req, financeiro)
 
 	case "logout":
 		return tratarLogout(sessao, req)
@@ -111,7 +126,13 @@ func despachar(
 		return tratarConsultarReservas(repo, sessao.Usuario, req, busca)
 
 	case "cancelar_reserva":
-		return tratarCancelarReserva(repo, sessao.Usuario, req)
+		return tratarCancelarReserva(repo, sessao.Usuario, req, busca)
+
+	case "confirmar_trecho":
+		return tratarConfirmarTrecho(sessao.Usuario, req, busca)
+
+	case "consultar_saldo":
+		return tratarConsultarSaldo(sessao.Usuario, req, financeiro)
 
 	default:
 		return erro(
@@ -121,11 +142,47 @@ func despachar(
 	}
 }
 
+func tratarConfirmarTrecho(usuario string, req protocolo.Requisicao, busca *consorcio.BuscaDistribuida) protocolo.Resposta {
+	var dados protocolo.ConfirmarTrechoDados
+	if err := json.Unmarshal(req.Dados, &dados); err != nil {
+		return erro(req, "dados invalidos: "+err.Error())
+	}
+	if busca == nil || busca.Coordenador == nil {
+		return erro(req, "coordenador de reservas indisponivel")
+	}
+	ctx, cancelar := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelar()
+	if err := busca.Coordenador.ConfirmarTrecho(ctx, dados.TransacaoID, dados.IDTrecho, usuario); err != nil {
+		return erro(req, err.Error())
+	}
+	return ok(req, map[string]string{"mensagem": "trecho confirmado e pagamento registrado"})
+}
+
+func tratarConsultarSaldo(usuario string, req protocolo.Requisicao, financeiro *ledgerdomain.Service) protocolo.Resposta {
+	if financeiro == nil {
+		return erro(req, "ledger financeiro não está habilitado neste servidor")
+	}
+	ctx, cancelar := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelar()
+	saldo, err := financeiro.ConsultarSaldo(ctx, usuario)
+	if err != nil {
+		return erro(req, err.Error())
+	}
+	return ok(req, map[string]any{
+		"carteira":            saldo.Carteira,
+		"disponivel_unidades": saldo.Disponivel,
+		"bloqueado_unidades":  saldo.Bloqueado,
+		"disponivel_vjc":      float64(saldo.Disponivel) / 100,
+		"bloqueado_vjc":       float64(saldo.Bloqueado) / 100,
+	})
+}
+
 // tratarLogin valida as credenciais e atualiza a sessão.
 func tratarLogin(
 	repo *estado.Repositorio,
 	sessao *Sessao,
 	req protocolo.Requisicao,
+	financeiro *ledgerdomain.Service,
 ) protocolo.Resposta {
 	var dados protocolo.LoginDados
 
@@ -141,6 +198,13 @@ func tratarLogin(
 		return erro(req, "usuario ou senha invalidos")
 	}
 
+	if financeiro != nil {
+		ctx, cancelar := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelar()
+		if _, err := financeiro.GarantirCarteira(ctx, dados.Usuario); err != nil {
+			return erro(req, "login validado, mas não foi possível preparar a carteira financeira: "+err.Error())
+		}
+	}
 	sessao.Autenticado = true
 	sessao.Usuario = dados.Usuario
 	sessao.Role = role
@@ -174,6 +238,7 @@ func tratarCadastro(
 	repo *estado.Repositorio,
 	sessao *Sessao,
 	req protocolo.Requisicao,
+	financeiro *ledgerdomain.Service,
 ) protocolo.Resposta {
 	var dados protocolo.CadastroDados
 
@@ -200,6 +265,13 @@ func tratarCadastro(
 		return erro(req, err.Error())
 	}
 
+	if financeiro != nil {
+		ctx, cancelar := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancelar()
+		if _, err := financeiro.GarantirCarteira(ctx, dados.Usuario); err != nil {
+			return erro(req, "usuário criado, mas não foi possível preparar a carteira financeira: "+err.Error())
+		}
+	}
 	sessao.Autenticado = true
 	sessao.Usuario = dados.Usuario
 	sessao.Role = dados.Role

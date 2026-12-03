@@ -355,7 +355,44 @@ só é removida quando o cliente recebe estado terminal (`CONFIRMADA` ou
 `ABORTADA`). Clientes externos ao terminal devem igualmente reutilizar o mesmo
 `IDRequisicao` ao repetir uma tentativa cujo resultado ficou desconhecido.
 
-O cancelamento de um itinerário distribuído ainda não é implementado como uma
-transação global. Nesta versão, o servidor bloqueia o cancelamento local de
-reservas marcadas como coordenadas, evitando liberar apenas parte do itinerário.
-Um fluxo global de cancelamento requer decisão e operações locais próprias.
+## 13. Cancelamento distribuído
+
+O cancelamento é solicitado pelo passageiro ao servidor coordenador usando o
+ID global da transação, e não somente o ID local de uma empresa. O coordenador:
+
+1. valida que o usuário é o passageiro da reserva e que o escrow ainda pode ser
+   cancelado;
+2. persiste `CancelamentoIniciado` no log da transação;
+3. chama a operação de cancelamento em cada empresa participante e persiste cada
+   ACK;
+4. reembolsa o saldo restante do escrow no ledger;
+5. marca a transação como `CANCELADA`.
+
+Endpoint entre empresas:
+
+```http
+POST /v1/transacoes/{id}/cancelar
+X-VaiJunto-Empresa: empresa-a
+Content-Type: application/json
+```
+
+Corpo:
+
+```json
+{
+  "reserva_id": 12,
+  "passageiro": "ana"
+}
+```
+
+A rota só aceita chamadas da coordenadora configurada como peer. Uma repetição
+é idempotente. Se algum participante ou o Fabric estiver indisponível, a
+transação permanece pendente e é retomada pela rotina periódica do coordenador.
+O estado `CANCELAMENTO_PENDENTE` indica que o cancelamento começou, mas ainda
+faltam ACKs ou o reembolso. A recuperação depende da preservação do JSON da
+coordenadora e do retorno dos participantes.
+
+O cancelamento local simples permanece bloqueado para reservas coordenadas; use
+o ID global para cancelar o itinerário completo. Um escrow totalmente liquidado
+não pode ser cancelado. Após pagamentos parciais, somente o valor ainda
+bloqueado é devolvido; não há multa ou retenção.

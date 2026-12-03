@@ -1,162 +1,123 @@
-# Checklist de implementação — Fase 3 (ledger com Hyperledger Fabric)
+# Checklist da Fase 3 — Hyperledger Fabric
 
-Este checklist segue a arquitetura de `docs/decisoes-ledger.md`. A ordem é intencional: primeiro validar a infraestrutura, depois o contrato, em seguida o adaptador Go e, por último, integrar o fluxo de reserva. Não implementar blockchain própria.
+Legenda: `[x]` implementado e coberto por testes locais; `[~]` implementado no código, mas ainda sem validação com uma rede Fabric real ou com a topologia final; `[ ]` fora do MVP simples ou ainda necessário para produção/consórcio.
 
-## Etapa 0 — Fechar as decisões funcionais
+Este checklist descreve o pacote entregue. O procedimento reproduzível está em `docs/testes-fase3.md`.
 
-- [x] Definir `Carona.Preco` como preço total da carona em R$, dividido igualmente entre todos os seus trechos; o itinerário soma apenas os trechos utilizados.
-- [ ] Definir a taxa de conversão entre R$ e VJC e a conversão para unidade mínima (100 unidades mínimas por VJC).
-- [ ] Definir o total inicial de VJC e a distribuição do genesis.
-- [ ] Definir a matriz de cancelamento (prazo, percentual/valor de reembolso e destinatário da retenção).
-- [ ] Definir a hipótese de confiança para o timestamp usado no cálculo dos prazos de cancelamento.
-- [ ] Confirmar se a conclusão de cada perna depende apenas do motorista ou também do passageiro.
-- [ ] Confirmar a hipótese de confiança: Raft/CFT ou requisito explícito de BFT/PoW.
+## Etapa 0 — Decisões funcionais do MVP
 
-**Critério de conclusão:** os itens que afetam saldos e cancelamentos estão aprovados e registrados em `docs/decisoes-ledger.md`.
+- [x] Valores do ledger representados por `int64`, em unidades mínimas de VJC (100 unidades mínimas = 1 VJC).
+- [x] Um escrow por reserva, com uma perna financeira por trecho.
+- [x] O passageiro autoriza a conclusão de cada trecho.
+- [x] Cada confirmação paga somente a carteira do motorista vinculada àquela perna.
+- [x] Cancelamento devolve o saldo restante, sem multa ou retenção; pernas já pagas permanecem pagas.
+- [x] Conversão provisória e configurável: `VAIJUNTO_BRL_POR_VJC_CENTAVOS=100`, isto é, 1 VJC = R$ 1,00 para demonstração local.
+- [~] A taxa acima é uma hipótese técnica de teste, não uma decisão econômica aprovada para emissão/resgate real.
+- [~] Raft/CFT é hipótese inicial para a rede do consórcio; requer aprovação de governança.
 
-## Etapa 1 — Preparar o ambiente Fabric local
+## Etapa 1 — Ambiente Fabric local
 
-- [ ] Instalar Docker e ferramentas exigidas pela versão escolhida do Fabric.
-- [ ] Baixar uma versão compatível dos binários e imagens do Hyperledger Fabric.
-- [ ] Clonar/baixar `hyperledger/fabric-samples` fora do diretório da aplicação ou registrar a versão utilizada.
-- [ ] Executar o `test-network` oficial e criar um canal de teste.
-- [ ] Implantar o chaincode de exemplo `asset-transfer-basic`.
-- [ ] Executar uma consulta e uma transação de escrita a partir de uma aplicação de exemplo.
-- [ ] Registrar versões de Fabric, imagens Docker e dependências no README de `fabric/`.
+- [x] Instruções para usar `fabric-samples/test-network`.
+- [~] Cliente Gateway real implementado sob a tag `fabric`.
+- [ ] Compilar e executar o cliente Gateway real no ambiente do usuário.
+- [ ] Compilar/testar o módulo independente do chaincode no ambiente do usuário.
+- [ ] Implantar a versão atualizada do chaincode no `mychannel` e executar o teste de integração.
 
-**Critério de conclusão:** a rede de exemplo inicia, confirma transações e permite consultar o estado. Ainda não integrar ao VaiJunto.
+## Etapa 2 — Rede do consórcio
 
-## Etapa 2 — Modelar a rede do consórcio
+- [ ] Criar MSPs definitivos para as três organizações.
+- [ ] Configurar peers e canal compartilhado para as três empresas.
+- [ ] Definir ordering service, política de endosso e governança.
+- [ ] Definir certificados, TLS, cópias de segurança e recuperação.
+- [ ] Testar transações com peers de organizações distintas e indisponibilidade de nós.
 
-- [ ] Definir MSP IDs para OrgA, OrgB e OrgC.
-- [ ] Criar um peer para cada organização.
-- [ ] Criar/configurar o canal compartilhado `vaijunto`.
-- [ ] Configurar o serviço de ordenação de três nós Raft para o ambiente-alvo.
-- [ ] Definir certificados, TLS, volumes persistentes e política de backup.
-- [ ] Configurar a política inicial de endosso 2-de-3 para o chaincode financeiro.
-- [ ] Testar a consulta e a escrita usando peers de organizações diferentes.
-- [ ] Testar a continuidade do serviço com um orderer indisponível.
+O `test-network` é apenas ambiente de desenvolvimento, não a rede definitiva do consórcio.
 
-**Critério de conclusão:** os três peers possuem a mesma altura/estado do canal e uma transação confirmada pode ser consultada pelas três empresas. A indisponibilidade isolada de um orderer não interrompe novas escritas, desde que haja quorum.
+## Etapa 3 — Chaincode `vaijunto-ledger`
 
-## Etapa 3 — Implementar o chaincode `vaijunto-ledger`
+- [x] Cadastro de carteira com prova de posse Ed25519.
+- [x] Endereço derivado por SHA-256 da chave pública.
+- [x] Consulta de carteira, saldo e nonce.
+- [x] Transferência assinada, nonce e idempotência.
+- [x] `Mint` restrito a `Org1MSP` para laboratório.
+- [x] Escrow multi-perna e validação da soma dos valores.
+- [x] Pagamento incremental após assinatura do passageiro.
+- [x] Reembolso do saldo restante sem multa.
+- [x] Consulta de operação, escrow e histórico de versões da carteira.
+- [~] Compilação, testes e implantação contra Fabric real ainda precisam ser executados no WSL2.
+- [ ] Substituir a permissão de `Mint` de laboratório por governança formal de emissão.
 
-- [x] Criar o primeiro scaffold em Go em `fabric/chaincode/vaijunto-ledger/chaincode-go/`.
-- [x] Incluir operações iniciais de carteira, consulta de saldo/nonce, transferência assinada, emissão administrativa de laboratório, criação de escrow, liquidação multi-destinatário e reembolso.
-- [ ] Baixar dependências, compilar e executar testes do chaincode no WSL2/Fabric.
+## Etapa 4 — Adaptador Fabric Go
 
-O código atual é uma primeira versão funcional em desenvolvimento, não a conclusão desta etapa. Ainda faltam as funções abaixo, com validação de entradas, autorização, idempotência conforme a política definitiva e testes unitários/integração:
+- [x] `internal/ledger/fabric` implementa a interface `ledger.Ledger`.
+- [x] Cliente Gateway real (tag `fabric`) e stub (tag `!fabric`) separados.
+- [x] Consultas, submissões, recibos, IDs idempotentes e reconciliação de timeout implementados.
+- [x] Testes do adaptador com Gateway falso.
+- [x] Testes gerais da aplicação, detector de corrida, `go vet` e `go build` executados sem Fabric.
+- [~] Compilação e integração do Gateway real dependem de baixar as dependências e conectar a uma rede.
 
-- [ ] `RegistrarCarteira`: registrar chave pública Ed25519 e validar prova de posse.
-- [ ] `ConsultarSaldo`: retornar saldo disponível e bloqueado.
-- [ ] `Transferir`: debitar/creditar duas carteiras atomicamente.
-- [ ] `BloquearReserva`: criar um único escrow para todo o itinerário e validar a soma das pernas.
-- [ ] `ConfirmarTrechoConcluido`: validar a carteira do motorista e marcar a perna como concluída.
-- [ ] Liquidar automaticamente o escrow quando todas as pernas estiverem concluídas.
-- [ ] `CancelarReserva`: aplicar a política versionada, realizar reembolso e retenção atomicamente.
-- [ ] `RegistrarAvaliacao`: registrar nota/ocorrência assinada e append-only.
-- [ ] `ConsultarHistorico`: consultar operações e eventos por carteira/reserva.
-- [ ] Criar função administrativa de genesis, sem emissão pública posterior.
-- [ ] Garantir nonce sequencial por carteira.
-- [ ] Garantir que ID repetido com o mesmo conteúdo seja idempotente e ID repetido com conteúdo diferente seja rejeitado (consultar idempotência antes de validar o nonce para permitir reenvio após timeout).
+## Etapa 5 — Carteiras dos usuários
 
-**Critério de conclusão:** testes demonstram que nenhuma carteira gasta mais do que possui, que o escrow não paga antes da conclusão, que a soma dos pagamentos corresponde ao valor bloqueado e que reenvios não duplicam operações.
+- [x] Geração de chaves Ed25519, derivação do endereço e assinaturas.
+- [x] Cofre local AES-GCM para chaves privadas, com arquivo restrito e chave mestra de ambiente.
+- [x] Associação do endereço público ao usuário no repositório local.
+- [x] Criação/registro automático da carteira no cadastro/login quando o ledger está habilitado.
+- [x] A chave privada não é enviada pelo protocolo TCP nem gravada no JSON de usuários.
+- [~] O cofre é custodial no servidor no MVP local; não é custódia distribuída nem solução de produção.
+- [ ] Para produção, migrar chaves para dispositivo do usuário, HSM ou serviço de custódia aprovado e planejar recuperação.
 
-## Etapa 4 — Criar o adaptador Fabric em Go
+## Etapa 6 — Transferências e saldo
 
-- [ ] Criar `internal/ledger/fabric` como implementação da interface `internal/ledger.Ledger`.
-- [ ] Adicionar a dependência oficial `github.com/hyperledger/fabric-gateway` em versão compatível com a rede escolhida.
-- [ ] Carregar endpoint, TLS e identidade MSP do servidor por configuração/variáveis de ambiente.
-- [ ] Implementar conexão, consulta, submissão e espera pelo commit.
-- [ ] Diferenciar transação confirmada, inválida e resultado desconhecido por timeout.
-- [ ] Reutilizar o ID idempotente ao recuperar operações com resultado incerto.
-- [ ] Criar testes unitários com um fake da interface e testes de integração contra o test-network.
+- [x] Transferência assinada, saldo disponível/bloqueado e nonce.
+- [x] Serialização de operações por carteira no serviço para evitar disputa de nonce.
+- [x] Consulta de saldo no menu do passageiro e motorista.
+- [~] Transferências e histórico ainda precisam ser validados contra peers Fabric reais.
 
-**Critério de conclusão:** o restante da aplicação depende somente de `internal/ledger.Ledger`; não importa o SDK diretamente em `casosdeuso`, `estado` ou `consorcio`.
+## Etapa 7 — Escrow integrado à reserva distribuída
 
-## Etapa 5 — Ligar usuários às carteiras
+- [x] ID global e estável da transação coordenada usado como ID da reserva financeira.
+- [x] Dados de preço e carteira do motorista recuperados dos repositórios participantes, não confiados ao cliente.
+- [x] Preparação de assentos antes do bloqueio financeiro; confirmação operacional somente após o bloqueio.
+- [x] Falha no bloqueio inicia compensação/aborto e consulta por ID estável.
+- [x] Estado da coordenação persistido no JSON da empresa coordenadora.
+- [x] Recuperação periódica de transações pendentes a cada cinco segundos.
+- [~] O fluxo financeiro está integrado por código e testes com ledger falso; falta executar com Fabric real.
 
-- [ ] Criar geração/importação local de chaves Ed25519 no lado do cliente ou em ferramenta segura do usuário.
-- [ ] Derivar o endereço a partir da chave pública conforme `decisoes-ledger.md`.
-- [ ] Implementar registro da carteira no Fabric com prova de posse.
-- [ ] Relacionar usuário local à carteira global no cadastro do VaiJunto.
-- [ ] Implementar assinatura dos comandos financeiros no cliente.
-- [ ] Validar assinatura e nonce no chaincode.
-- [ ] Garantir que chave privada não seja enviada ao servidor nem persistida no JSON.
+## Etapa 8 — Pagamento por trecho
 
-**Critério de conclusão:** um usuário consegue consultar sua carteira e autorizar transferência; assinatura inválida, nonce repetido ou endereço adulterado são rejeitados.
+- [x] O menu do passageiro apresenta ID da transação e identificador `empresa/carona/índice` de cada trecho.
+- [x] Confirmação autorizada somente pelo passageiro dono da reserva.
+- [x] Cada confirmação libera apenas o valor da perna correspondente.
+- [x] Repetição usa ID de operação estável e é idempotente.
+- [~] Pagamento com Fabric real ainda precisa ser exercitado no test-network.
 
-## Etapa 6 — Implementar transferências e histórico
+## Etapa 9 — Cancelamento e recuperação
 
-- [ ] Criar testes com duas carteiras e saldos de genesis controlados.
-- [ ] Testar transferência válida e insuficiência de saldo.
-- [ ] Testar destino inexistente, valor zero/negativo e nonce incorreto.
-- [ ] Testar repetição da mesma operação.
-- [ ] Testar duas transferências concorrentes tentando consumir o mesmo saldo.
-- [ ] Expor operações ao cliente VaiJunto somente após o commit ser confirmado.
+- [x] O cancelamento global remove os participantes da reserva em todas as empresas.
+- [x] Cancelamento é registrado em etapas e cada participante confirma sua remoção.
+- [x] O escrow reembolsa apenas o restante bloqueado.
+- [x] Cancelamento é idempotente e pode ser retomado após reinício do coordenador.
+- [x] Cancelamento bloqueado quando o escrow já foi totalmente liquidado.
+- [x] Teste automatizado de falha no reembolso e retomada da saga com serviço financeiro falso.
+- [~] Ainda falta validar a recuperação com vários processos reais e rede Fabric real.
 
-**Critério de conclusão:** saldos consultados em OrgA, OrgB e OrgC são iguais após as operações confirmadas.
+## Etapa 10 — Reputação
 
-## Etapa 7 — Integrar escrow à reserva distribuída
+- [x] Avaliações ficam fora do ledger financeiro do MVP.
+- [ ] Implementar módulo de reputação operacional somente se permanecer como exigência acadêmica.
 
-- [ ] Definir um ID global de reserva reutilizado no JSON e no Fabric.
-- [ ] Estender a máquina de estados da coordenação para registrar preparação, bloqueio financeiro e confirmação operacional.
-- [ ] Preparar assentos em todos os participantes usando o protocolo atual.
-- [ ] Depois da preparação de todos, solicitar bloqueio do valor integral no Fabric.
-- [ ] Só confirmar as reservas locais depois de o escrow estar confirmado.
-- [ ] Persistir cada transição antes de iniciar a próxima etapa.
-- [ ] Se o bloqueio falhar definitivamente, abortar as preparações locais.
-- [ ] Se houver timeout após submissão ao Fabric, consultar pelo ID idempotente antes de decidir abortar.
-- [ ] Se a confirmação operacional ficar pendente após o escrow, manter estado pendente e recuperar; não liberar o escrow por timeout.
-- [ ] Testar falha de processo entre cada par de etapas e reinicialização dos servidores.
+## Etapa 11 — Validação e entrega
 
-**Critério de conclusão:** uma reserva com trechos de A, B e C gera um único escrow com todas as pernas, não duplica bloqueios e pode ser recuperada após queda de um servidor.
+- [x] `go test ./... -count=1`.
+- [x] `go test -race ./... -count=1`.
+- [x] `go vet ./...`.
+- [x] `go build ./...`.
+- [x] `gofmt` nos arquivos Go alterados.
+- [~] `go test -tags fabric`/chaincode e integração real precisam ser executados após baixar dependências e iniciar o test-network.
+- [ ] Teste de implantação e recuperação com três processos/organizações reais.
 
-## Etapa 8 — Pagamento após conclusão
+## Critério de conclusão
 
-- [ ] Associar cada perna do escrow à carteira do motorista correto.
-- [ ] Permitir que somente o motorista daquela perna confirme sua conclusão.
-- [ ] Impedir confirmação de trecho que não pertence à reserva.
-- [ ] Após a última confirmação, pagar todas as pernas em uma única transação Fabric.
-- [ ] Testar motorista duplicando confirmação, motorista incorreto e perna pendente.
-- [ ] Conferir que a soma dos créditos recebidos corresponde ao escrow liquidado.
+O pacote entrega um **MVP de aplicação integrado em código**: cadastro de carteira, bloqueio por reserva, pagamento incremental por trecho, cancelamento distribuído com reembolso e recuperação persistente estão ligados ao fluxo da aplicação. Os testes locais aprovados utilizam doubles para não depender de uma rede Fabric.
 
-**Critério de conclusão:** nenhum motorista recebe antes da conclusão de todas as pernas e cada motorista recebe exatamente o valor associado à sua perna.
-
-## Etapa 9 — Cancelamentos e recuperação
-
-- [ ] Implementar cancelamento distribuído da reserva operacional entre as empresas participantes.
-- [ ] Implementar a política única de cancelamento no chaincode.
-- [ ] Registrar a versão da política aplicada em cada escrow.
-- [ ] Executar reembolso e retenções em uma transação atômica do Fabric.
-- [ ] Garantir que escrow liquidado não possa ser cancelado/reembolsado novamente.
-- [ ] Implementar recuperação de cancelamentos interrompidos com IDs idempotentes.
-- [ ] Testar cancelamento antes da partida, perto da partida, após início e por falha de motorista/empresa conforme a matriz aprovada.
-
-**Critério de conclusão:** cancelamento operacional e financeiro terminam no mesmo resultado lógico, mesmo após repetição ou queda de processo; não há reembolso duplicado.
-
-## Etapa 10 — Reputação e ocorrências
-
-- [ ] Permitir avaliação somente entre participantes de uma reserva elegível.
-- [ ] Validar nota no intervalo de 1 a 5.
-- [ ] Exigir assinatura do autor e ID de evento único.
-- [ ] Registrar ocorrências tipificadas e hash de evidência opcional.
-- [ ] Impedir exclusão/alteração de eventos anteriores.
-- [ ] Implementar evento de contestação/correção que referencie o registro original.
-- [ ] Não gravar dados pessoais ou documentos no ledger.
-
-**Critério de conclusão:** qualquer empresa consulta o mesmo histórico de eventos e uma correção mantém o evento original auditável.
-
-## Etapa 11 — Testes finais e documentação
-
-- [ ] Executar `go test ./... -count=1`.
-- [ ] Executar `go test -race ./... -count=1`.
-- [ ] Executar `go vet ./...` e `go build ./...`.
-- [ ] Testar todos os peers e a recuperação após reinício.
-- [ ] Testar perda temporária de um peer e de um orderer separadamente.
-- [ ] Conferir persistência de volumes do Fabric após reinício de containers.
-- [ ] Documentar variáveis de ambiente, certificados e inicialização sem incluir chaves privadas.
-- [ ] Atualizar os diagramas e registrar limitações (Raft/CFT, ausência de ACID entre JSON e Fabric).
-- [ ] Preparar uma demonstração com duas carteiras, transferência, reserva multiempresa, escrow, conclusão, pagamento e reputação.
-
-**Critério de conclusão:** fluxo completo reproduzível a partir de instruções documentadas, com testes mostrando idempotência, prevenção de gasto duplicado, pagamento posterior à conclusão, cancelamento e histórico compartilhado.
+A **validação do MVP com Hyperledger Fabric real** continua pendente até compilar o cliente/chaincode com as dependências, implantar o chaincode atualizado e executar o teste de integração no `test-network`. A topologia definitiva do consórcio, custódia de produção, governança de emissão e definição econômica de BRL/VJC também não fazem parte desta entrega.

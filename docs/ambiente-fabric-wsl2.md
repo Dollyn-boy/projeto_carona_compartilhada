@@ -70,7 +70,7 @@ go env GOPATH
 go env GOMODCACHE
 ```
 
-Se Go não estiver instalado ou estiver incompatível com as dependências escolhidas, instale uma versão suportada antes de desenvolver o chaincode e a aplicação Gateway. A rede de demonstração pode ser iniciada independentemente da aplicação Go do VaiJunto.
+O módulo principal declara Go 1.23.0 e usa o SDK Fabric Gateway Go v1.8.0. Instale Go 1.23.0 ou superior antes de compilar a integração. O módulo do chaincode é separado e declara a Contract API Go v1.2.2. A rede de demonstração pode ser iniciada independentemente da aplicação VaiJunto.
 
 ## 5. Criar uma pasta de trabalho e instalar Fabric
 
@@ -208,7 +208,7 @@ cd ~/fabric-dev/fabric-samples/test-network
 - [ ] `go run .` na aplicação `application-gateway-go` executa consultas e transações de exemplo.
 - [ ] Versões de Fabric, imagens Docker e Go foram anotadas para reprodução do ambiente.
 
-Somente depois desses pontos faz sentido criar a rede de desenvolvimento do VaiJunto com OrgA, OrgB e OrgC, o canal `vaijunto`, os peers de cada organização, o serviço de ordenação planejado e o chaincode `vaijunto-ledger`.
+O exemplo `basic` é apenas uma etapa de aprendizagem opcional. Para validar o MVP atual, use o `test-network` com `mychannel`, compile e implante o chaincode `vaijunto-ledger` e siga `docs/testes-fase3.md`. A topologia OrgA/OrgB/OrgC, o canal compartilhado, as políticas de endosso e a governança do ordering service são trabalho posterior para a rede definitiva do consórcio.
 
 ## Referências oficiais
 

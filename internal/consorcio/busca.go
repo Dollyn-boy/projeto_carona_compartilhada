@@ -195,12 +195,14 @@ func (b *BuscaDistribuida) buscarTrechosPeer(
 
 		arestas = append(arestas, dominio.ArestaDisponivel{
 			Trecho: dominio.Trecho{
-				EmpresaID: t.EmpresaID,
-				IDCarona:  t.IDCarona,
-				Indice:    t.Indice,
-				Origem:    dominio.Cidade(t.Origem),
-				Destino:   dominio.Cidade(t.Destino),
-				Preco:     item.Preco,
+				EmpresaID:         t.EmpresaID,
+				IDCarona:          t.IDCarona,
+				Indice:            t.Indice,
+				Origem:            dominio.Cidade(t.Origem),
+				Destino:           dominio.Cidade(t.Destino),
+				Preco:             item.Preco,
+				Motorista:         t.Motorista,
+				CarteiraMotorista: t.CarteiraMotorista,
 			},
 			AssentosDisponiveis: item.AssentosDisponiveis,
 		})

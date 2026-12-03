@@ -20,12 +20,14 @@ func itinerarioParaDados(it dominio.Itinerario) protocolo.ItinerarioDados {
 	trechos := make([]protocolo.TrechoDados, len(it.Passos))
 	for i, t := range it.Passos {
 		trechos[i] = protocolo.TrechoDados{
-			EmpresaID: t.EmpresaID,
-			IDCarona:  t.IDCarona,
-			Indice:    t.Indice,
-			Origem:    string(t.Origem),
-			Destino:   string(t.Destino),
-			Preco:     t.Preco,
+			EmpresaID:         t.EmpresaID,
+			IDCarona:          t.IDCarona,
+			Indice:            t.Indice,
+			Origem:            string(t.Origem),
+			Destino:           string(t.Destino),
+			Preco:             t.Preco,
+			Motorista:         t.Motorista,
+			CarteiraMotorista: t.CarteiraMotorista,
 		}
 	}
 	return protocolo.ItinerarioDados{
@@ -44,12 +46,14 @@ func dadosParaItinerario(trechos []protocolo.TrechoDados) dominio.Itinerario {
 	// Para cada trecho recebido do cliente, converte para dominio.Trecho e coloca no slice passos.
 	for i, t := range trechos {
 		passos[i] = dominio.Trecho{
-			EmpresaID: t.EmpresaID,
-			IDCarona:  t.IDCarona,
-			Indice:    t.Indice,
-			Origem:    dominio.Cidade(t.Origem),
-			Destino:   dominio.Cidade(t.Destino),
-			Preco:     t.Preco,
+			EmpresaID:         t.EmpresaID,
+			IDCarona:          t.IDCarona,
+			Indice:            t.Indice,
+			Origem:            dominio.Cidade(t.Origem),
+			Destino:           dominio.Cidade(t.Destino),
+			Preco:             t.Preco,
+			Motorista:         t.Motorista,
+			CarteiraMotorista: t.CarteiraMotorista,
 		}
 	}
 	// Retorna um dominio.Itinerario com os passos reconstruídos.
@@ -63,12 +67,14 @@ func reservaParaResposta(r dominio.Reserva) protocolo.ReservaResposta {
 	trechos := make([]protocolo.TrechoDados, len(r.Itens))
 	for i, item := range r.Itens {
 		trechos[i] = protocolo.TrechoDados{
-			EmpresaID: item.Trecho.EmpresaID,
-			IDCarona:  item.Trecho.IDCarona,
-			Indice:    item.Trecho.Indice,
-			Origem:    string(item.Trecho.Origem),
-			Destino:   string(item.Trecho.Destino),
-			Preco:     item.Trecho.Preco,
+			EmpresaID:         item.Trecho.EmpresaID,
+			IDCarona:          item.Trecho.IDCarona,
+			Indice:            item.Trecho.Indice,
+			Origem:            string(item.Trecho.Origem),
+			Destino:           string(item.Trecho.Destino),
+			Preco:             item.Trecho.Preco,
+			Motorista:         item.Trecho.Motorista,
+			CarteiraMotorista: item.Trecho.CarteiraMotorista,
 		}
 	}
 	empresaID := ""
@@ -232,6 +238,9 @@ func tratarConsultarReservas(
 	// conectado à empresa que iniciou a coordenação.
 	if busca != nil && busca.Coordenador != nil {
 		for _, tx := range repo.ListarTransacoesCoordenadasDoPassageiro(usuario) {
+			if tx.Cancelada {
+				continue
+			}
 			for _, participante := range tx.Participantes {
 				item := protocolo.ReservaResposta{
 					ID:          participante.ReservaID,
@@ -255,17 +264,25 @@ func tratarConsultarReservas(
 	return ok(req, resposta)
 }
 
-func tratarCancelarReserva(repo *estado.Repositorio, usuario string, req protocolo.Requisicao) protocolo.Resposta {
+func tratarCancelarReserva(repo *estado.Repositorio, usuario string, req protocolo.Requisicao, busca *consorcio.BuscaDistribuida) protocolo.Resposta {
 	var dados protocolo.CancelarReservaDados
 	if err := json.Unmarshal(req.Dados, &dados); err != nil {
 		return erro(req, "dados invalidos: "+err.Error())
 	}
 
-	if dados.EmpresaID != "" && dados.EmpresaID != repo.EmpresaID() {
-		return erro(req, "esta reserva pertence a outra empresa; conecte-se ao servidor coordenador")
-	}
 	if dados.TransacaoID != "" {
-		return erro(req, "cancelamento de itinerario distribuido ainda nao esta disponivel; nenhuma parte foi cancelada")
+		if busca == nil || busca.Coordenador == nil {
+			return erro(req, "coordenador de reservas indisponivel")
+		}
+		ctx, cancelar := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancelar()
+		if err := busca.Coordenador.CancelarReserva(ctx, dados.TransacaoID, usuario); err != nil {
+			return erro(req, err.Error())
+		}
+		return ok(req, map[string]string{"mensagem": "reserva cancelada e reembolso processado"})
+	}
+	if dados.EmpresaID != "" && dados.EmpresaID != repo.EmpresaID() {
+		return erro(req, "esta reserva pertence a outra empresa; informe o ID da transação distribuída no servidor coordenador")
 	}
 	if err := repo.CancelarReserva(dados.IDReserva, usuario); err != nil {
 		return erro(req, err.Error())

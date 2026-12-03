@@ -1,81 +1,44 @@
-# Entrega: primeira versão do chaincode `vaijunto-ledger`
+# Entrega técnica — chaincode `vaijunto-ledger`
 
-## Conteúdo
+## Arquivos
 
-O contrato inteligente em Go está em:
+`fabric/chaincode/vaijunto-ledger/chaincode-go/` contém o contrato Go, a derivação de endereço, os testes puros do endereço e o módulo independente do chaincode.
 
-`fabric/chaincode/vaijunto-ledger/chaincode-go/`
+## Operações
 
-Arquivos principais:
-
-- `main.go`: registra e inicia o chaincode.
-- `contract.go`: operações de carteira, transferências, emissão administrativa, escrow, liquidação, reembolso e consultas.
-- `wallet.go`: estrutura da carteira e derivação de endereço a partir da chave pública Ed25519.
-- `go.mod`: módulo Go e dependência da Fabric Contract API.
-- `README.md`: operações, regras de assinatura, comandos e limitações.
-
-## Operações disponíveis
-
-| Operação | Finalidade |
+| Operação | Comportamento |
 |---|---|
-| `CreateWallet` | Cria carteira vinculada à chave pública Ed25519. |
-| `GetWallet` / `GetBalance` | Consulta carteira e saldos disponível/bloqueado. |
-| `GetNextNonce` | Consulta o próximo nonce esperado. |
-| `Transfer` | Transfere unidades inteiras de VJC com assinatura e nonce. |
-| `Mint` | Emissão administrativa provisória para testes. |
-| `CreateEscrow` | Bloqueia saldo do passageiro associado a uma reserva. |
-| `SettleEscrow` | Distribui o escrow em uma única transação para vários motoristas. |
-| `RefundEscrow` | Reembolsa o passageiro. |
-| `GetEscrow` / `GetTransaction` | Consulta escrow e transação. |
+| `RegisterWallet` | Cadastro Ed25519 com prova de posse |
+| `GetWallet`, `GetBalance`, `GetNextNonce` | Consultas da carteira |
+| `Transfer` | Transferência assinada com nonce e idempotência |
+| `Mint` | Emissão administrativa provisória para laboratório |
+| `CreateEscrow` | Bloqueio de um escrow por reserva com várias pernas |
+| `CompleteEscrowLeg` | Pagamento incremental depois da confirmação assinada pelo passageiro |
+| `RefundEscrow` | Reembolso integral do restante ainda bloqueado, sem multas |
+| `GetEscrow`, `GetOperation`, `GetTransaction` | Consultas de estado/recibo |
+| `GetWalletHistory` | Histórico de versões da chave da carteira |
 
-Valores do ledger são inteiros: 1 VJC = 100 unidades mínimas. O preço da
-carona continua representado em reais no sistema operacional; a taxa de
-conversão BRL/VJC ainda precisa ser definida.
+## Regra de pagamento
 
-## Relação com a alteração de preço por trecho
+O passageiro autenticado confirma a conclusão de cada trecho; no MVP custodial, o serviço assina a operação com a chave guardada no cofre. O chaincode identifica a perna dentro do escrow e paga a carteira do motorista previamente associada a ela. A chamada não permite ao passageiro escolher outro destinatário. A repetição com o mesmo ID e payload retorna o recibo existente. Um trecho concluído não pode ser pago novamente com um novo ID.
 
-A alteração `Carona.Preco` (`float64`) e a distribuição em centavos entre os
-trechos permanece no módulo principal. O chaincode não recebe diretamente
-`float64` nem faz conversão automática de reais para VJC. Essa conversão deve
-ser definida e validada na camada de integração antes da criação do escrow.
+No cancelamento, o passageiro autenticado solicita o reembolso e o serviço assina com a chave do cofre. O saldo ainda bloqueado retorna integralmente ao passageiro; os valores de trechos já pagos continuam com os motoristas.
 
-## Implantação de laboratório
+## Valores
 
-No Ubuntu/WSL2, com a rede `test-network` ativa:
+O ledger recebe inteiros em unidades mínimas de VJC (100 unidades mínimas = 1 VJC). Para o MVP local, a taxa configurável padrão é 100 centavos de real por VJC (`VAIJUNTO_BRL_POR_VJC_CENTAVOS=100`, equivalente a 1 VJC = R$ 1,00). É uma hipótese de demonstração, não uma regra econômica aprovada.
 
-```bash
-cd ~/caminho/do/projeto_carona_compartilhada/fabric/chaincode/vaijunto-ledger/chaincode-go
-go mod tidy
-go test ./...
-go build ./...
+## Estado de validação
 
-cd ~/fabric-dev/fabric-samples/test-network
-./network.sh deployCC \
-  -ccn vaijunto-ledger \
-  -ccp ~/caminho/do/projeto_carona_compartilhada/fabric/chaincode/vaijunto-ledger/chaincode-go \
-  -ccl go
-```
+O código do chaincode e o teste de derivação de endereço estão presentes. Neste ambiente, não foi possível baixar `fabric-contract-api-go` de `proxy.golang.org` por falha de DNS, portanto o módulo do chaincode **ainda precisa ser compilado e testado no WSL2**. O roteiro está em `docs/testes-fase3.md`.
 
-O ambiente de criação deste pacote não conseguiu acessar `proxy.golang.org`
-para baixar `fabric-contract-api-go`; portanto, a compilação do chaincode não
-foi validada aqui. Execute `go mod tidy`, `go test ./...` e `go build ./...`
-no WSL2 antes de implantá-lo.
+O cliente Fabric Gateway real usa a tag de build `fabric` no módulo principal. O teste de integração do adaptador também exige essa tag e uma rede local ativa.
 
 ## Limitações conhecidas
 
-- `Org1MSP` é administrador provisório do laboratório. Alterar antes da rede
-  final de três empresas.
-- `Mint` é uma operação de emissão administrativa para inicialização/teste;
-  falta definir e implementar a distribuição gênese definitiva.
-- O chaincode ainda não tem operações de reputação.
-- O Gateway ainda não foi ligado a `internal/ledger/fabric/` nem ao fluxo de
-  reserva da Fase 2.
-- A assinatura Ed25519 é validada no chaincode; falta implementar e testar
-  no cliente VaiJunto a serialização canônica e a geração das assinaturas.
-- A proteção contra repetição rejeita um ID de transação já utilizado; o
-  chamador precisa consultar `GetTransaction` para recuperar o resultado
-  anterior após timeout.
-- Não há transação ACID global entre o JSON da Fase 2 e o ledger Fabric.
-  A integração deve usar estados persistidos, idempotência e compensações.
-- O código ainda precisa de testes de contrato com `shimtest` ou ambiente
-  Fabric, revisão de segurança e políticas definitivas de endosso/autorização.
+- `Mint` está restrita ao MSP Org1 apenas como controle provisório de laboratório.
+- A taxa BRL/VJC usada no MVP é hipótese local; emissão inicial e resgate por reais não estão definidos.
+- O cofre de chaves é custodial e local, adequado somente para demonstração.
+- O fluxo de saga entre JSON operacional e Fabric está integrado em código, mas ainda precisa ser testado com Fabric real.
+- A topologia definitiva de três organizações e sua política de endosso ainda não foram implantadas.
+- Avaliações/reputação não fazem parte do ledger financeiro deste MVP.

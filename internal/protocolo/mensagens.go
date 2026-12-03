@@ -69,13 +69,22 @@ type CancelarReservaDados struct {
 	TransacaoID string `json:"transacao_id,omitempty"`
 }
 
+type ConfirmarTrechoDados struct {
+	TransacaoID string `json:"transacao_id"`
+	IDTrecho    string `json:"id_trecho"`
+}
+
+type ConsultarSaldoDados struct{}
+
 type TrechoDados struct {
-	EmpresaID string  `json:"empresa_id"`
-	IDCarona  string  `json:"id_carona"`
-	Indice    int     `json:"indice"`
-	Origem    string  `json:"origem"`
-	Destino   string  `json:"destino"`
-	Preco     float64 `json:"preco,omitempty"`
+	EmpresaID         string  `json:"empresa_id"`
+	IDCarona          string  `json:"id_carona"`
+	Indice            int     `json:"indice"`
+	Origem            string  `json:"origem"`
+	Destino           string  `json:"destino"`
+	Preco             float64 `json:"preco,omitempty"`
+	Motorista         string  `json:"motorista,omitempty"`
+	CarteiraMotorista string  `json:"carteira_motorista,omitempty"`
 }
 
 type ItinerarioDados struct {

@@ -22,10 +22,18 @@ import (
 // Coordenador executa a coordenação de uma reserva. Cada instância do
 // servidor pode coordenar as reservas dos passageiros conectados a ela;
 // não existe um coordenador global ou permanente.
+type ServicoFinanceiro interface {
+	BloquearReserva(ctx context.Context, idReserva, passageiro string, itinerary dominio.Itinerario) error
+	ConfirmarTrecho(ctx context.Context, idReserva, idTrecho, passageiro string) error
+	ValidarCancelamento(ctx context.Context, idReserva string) error
+	CancelarReserva(ctx context.Context, idReserva, passageiro string) error
+}
+
 type Coordenador struct {
 	Repositorio *estado.Repositorio
 	Peers       []Peer
 	HTTP        *http.Client
+	Financeiro  ServicoFinanceiro
 	porEmpresa  map[string]Peer
 
 	lockMu sync.Mutex
@@ -167,11 +175,14 @@ func (c *Coordenador) reservar(
 		return c.montarResposta(tx.ID), nil
 	}
 
+	itinerarioFinanceiro := dominio.Itinerario{Passos: make([]dominio.Trecho, len(itinerario.Passos))}
+	financeiroPorTrecho := make(map[string]dominio.Trecho, len(itinerario.Passos))
 	for _, participante := range participantes {
 		if err := c.Repositorio.MarcarPreparacaoTentada(tx.ID, participante.EmpresaID); err != nil {
 			return c.montarResposta(tx.ID), fmt.Errorf("registrar tentativa de preparacao: %w", err)
 		}
-		if err := c.prepararParticipante(ctx, tx.ID, passageiro, participante); err != nil {
+		preparado, err := c.prepararParticipante(ctx, tx.ID, passageiro, participante)
+		if err != nil {
 			_ = c.Repositorio.RegistrarErroParticipante(tx.ID, participante.EmpresaID, err.Error())
 			_ = c.Repositorio.RegistrarMotivoCoordenacao(tx.ID, err.Error())
 			if decisaoErr := c.Repositorio.DefinirDecisaoCoordenada(tx.ID, estado.DecisaoAbortar); decisaoErr != nil {
@@ -180,8 +191,39 @@ func (c *Coordenador) reservar(
 			_ = c.distribuirDecisao(ctx, tx.ID)
 			return c.montarResposta(tx.ID), nil
 		}
+		for _, trecho := range preparado.Passos {
+			financeiroPorTrecho[financialLegID(trecho)] = trecho
+		}
 		if err := c.Repositorio.RegistrarParticipantePreparado(tx.ID, participante.EmpresaID); err != nil {
 			return c.montarResposta(tx.ID), fmt.Errorf("registrar preparacao de %s: %w", participante.EmpresaID, err)
+		}
+	}
+	for i, trecho := range itinerario.Passos {
+		chave := financialLegID(trecho)
+		validado, ok := financeiroPorTrecho[chave]
+		if !ok {
+			return c.montarResposta(tx.ID), fmt.Errorf("empresa participante não confirmou os dados financeiros de %s", chave)
+		}
+		itinerarioFinanceiro.Passos[i] = validado
+	}
+
+	// O valor só é bloqueado depois que todas as empresas prepararam os assentos,
+	// mas antes de qualquer empresa confirmar a reserva. O ID da transação é o
+	// ID financeiro global e mantém a operação idempotente em caso de retry.
+	if c.Financeiro != nil {
+		if err := c.Financeiro.BloquearReserva(ctx, tx.ID, passageiro, itinerarioFinanceiro); err != nil {
+			_ = c.Repositorio.RegistrarMotivoCoordenacao(tx.ID, "bloqueio financeiro pendente: "+err.Error())
+			// Um timeout pode significar que o escrow foi criado. Só decidimos ABORTAR
+			// depois de reconciliar/refundar pelo mesmo ID; se falhar, a recuperação
+			// periódica tentará novamente sem confirmar os assentos.
+			if refundErr := c.Financeiro.CancelarReserva(ctx, tx.ID, passageiro); refundErr != nil {
+				return c.montarResposta(tx.ID), errors.Join(err, fmt.Errorf("reconciliar escrow após falha: %w", refundErr))
+			}
+			if decisaoErr := c.Repositorio.DefinirDecisaoCoordenada(tx.ID, estado.DecisaoAbortar); decisaoErr != nil {
+				return c.montarResposta(tx.ID), fmt.Errorf("persistir aborto após falha financeira: %w", decisaoErr)
+			}
+			_ = c.distribuirDecisao(ctx, tx.ID)
+			return c.montarResposta(tx.ID), nil
 		}
 	}
 
@@ -303,12 +345,20 @@ func (c *Coordenador) recuperarUmaSemLock(ctx context.Context, id string) error 
 	if err != nil {
 		return err
 	}
+	if tx.CancelamentoIniciado && !tx.Cancelada {
+		return c.cancelarReservaSemLock(ctx, id, tx.Passageiro)
+	}
 	if tx.Estado == estado.CoordenacaoConcluida {
 		return nil
 	}
 	if tx.Decisao == estado.DecisaoNenhuma {
 		if tx.Estado != estado.CoordenacaoPreparando {
 			return fmt.Errorf("estado %s sem decisao para transacao %s", tx.Estado, id)
+		}
+		if c.Financeiro != nil {
+			if err := c.Financeiro.CancelarReserva(ctx, tx.ID, tx.Passageiro); err != nil {
+				return fmt.Errorf("reconciliar eventual bloqueio financeiro da transacao %s: %w", id, err)
+			}
 		}
 		motivo := "recuperacao: coordenacao reiniciada antes de persistir uma decisao; aborto escolhido com seguranca"
 		if err := c.Repositorio.RegistrarMotivoCoordenacao(id, motivo); err != nil {
@@ -326,13 +376,16 @@ func (c *Coordenador) prepararParticipante(
 	ctx context.Context,
 	id, passageiro string,
 	participante estado.ParticipanteCoordenacao,
-) error {
+) (dominio.Itinerario, error) {
 	if participante.EmpresaID == c.Repositorio.EmpresaID() {
-		_, err := c.Repositorio.PrepararTransacao(id, passageiro, participante.Itinerario)
+		transacao, err := c.Repositorio.PrepararTransacao(id, passageiro, participante.Itinerario)
 		if err != nil {
-			return err
+			return dominio.Itinerario{}, err
 		}
-		return c.Repositorio.MarcarTransacaoCoordenada(id)
+		if err := c.Repositorio.MarcarTransacaoCoordenada(id); err != nil {
+			return dominio.Itinerario{}, err
+		}
+		return transacao.Itinerario, nil
 	}
 
 	dados := protocolo.PrepararTransacaoDados{
@@ -341,12 +394,24 @@ func (c *Coordenador) prepararParticipante(
 	}
 	var resposta protocolo.TransacaoParticipanteResposta
 	if err := c.chamarPeer(ctx, participante.EmpresaID, id, "preparar", dados, &resposta); err != nil {
-		return err
+		return dominio.Itinerario{}, err
 	}
 	if resposta.TransacaoID != id || resposta.EmpresaID != participante.EmpresaID || resposta.Estado != string(estado.EstadoPreparada) {
-		return fmt.Errorf("resposta de preparacao inconsistente da empresa %s", participante.EmpresaID)
+		return dominio.Itinerario{}, fmt.Errorf("resposta de preparacao inconsistente da empresa %s", participante.EmpresaID)
 	}
-	return nil
+	if len(resposta.Trechos) != len(participante.Itinerario.Passos) {
+		return dominio.Itinerario{}, fmt.Errorf("empresa %s não devolveu os dados financeiros autoritativos dos trechos", participante.EmpresaID)
+	}
+	preparado := dominio.Itinerario{Passos: make([]dominio.Trecho, len(resposta.Trechos))}
+	for i, t := range resposta.Trechos {
+		if t.EmpresaID != participante.EmpresaID || t.IDCarona != participante.Itinerario.Passos[i].IDCarona || t.Indice != participante.Itinerario.Passos[i].Indice {
+			return dominio.Itinerario{}, fmt.Errorf("empresa %s devolveu trecho financeiro divergente", participante.EmpresaID)
+		}
+		preparado.Passos[i] = dominio.Trecho{EmpresaID: t.EmpresaID, IDCarona: t.IDCarona, Indice: t.Indice,
+			Origem: dominio.Cidade(t.Origem), Destino: dominio.Cidade(t.Destino), Preco: t.Preco,
+			Motorista: t.Motorista, CarteiraMotorista: t.CarteiraMotorista}
+	}
+	return preparado, nil
 }
 
 // distribuirDecisao envia a decisão persistida e registra cada ACK recebido.
@@ -494,6 +559,114 @@ func (c *Coordenador) chamarPeer(
 	return nil
 }
 
+// ConfirmarTrecho autoriza o pagamento de uma perna somente para o passageiro
+// dono da transação e somente quando a reserva distribuída está confirmada.
+func (c *Coordenador) ConfirmarTrecho(ctx context.Context, id, idTrecho, passageiro string) error {
+	if c == nil || c.Repositorio == nil || c.Financeiro == nil {
+		return fmt.Errorf("serviço financeiro não está habilitado")
+	}
+	tx, err := c.Repositorio.ConsultarTransacaoCoordenada(id)
+	if err != nil {
+		return err
+	}
+	unlock := c.lockTransacao(chaveLockTransacao(tx))
+	defer unlock()
+	tx, err = c.Repositorio.ConsultarTransacaoCoordenada(id)
+	if err != nil {
+		return err
+	}
+	if tx.Passageiro != passageiro {
+		return fmt.Errorf("somente o passageiro da reserva pode confirmar o trecho")
+	}
+	if tx.Decisao != estado.DecisaoConfirmar || tx.Estado != estado.CoordenacaoConcluida || tx.Cancelada || tx.CancelamentoIniciado {
+		return fmt.Errorf("reserva ainda não está confirmada ou já foi cancelada")
+	}
+	for _, trecho := range tx.Itinerario.Passos {
+		if financialLegID(trecho) == idTrecho {
+			return c.Financeiro.ConfirmarTrecho(ctx, id, idTrecho, passageiro)
+		}
+	}
+	return fmt.Errorf("trecho %q não pertence à reserva %s", idTrecho, id)
+}
+
+// CancelarReserva coordena a remoção em todas as empresas e, por último,
+// reembolsa o saldo restante do escrow. Todas as etapas são repetíveis.
+func (c *Coordenador) CancelarReserva(ctx context.Context, id, passageiro string) error {
+	if c == nil || c.Repositorio == nil {
+		return fmt.Errorf("coordenador não configurado")
+	}
+	tx, err := c.Repositorio.ConsultarTransacaoCoordenada(id)
+	if err != nil {
+		return err
+	}
+	unlock := c.lockTransacao(chaveLockTransacao(tx))
+	defer unlock()
+	return c.cancelarReservaSemLock(ctx, id, passageiro)
+}
+
+// cancelarReservaSemLock executa a saga de cancelamento. Cada participante
+// confirma sua remoção no log local, permitindo retomar somente o que falta.
+func (c *Coordenador) cancelarReservaSemLock(ctx context.Context, id, passageiro string) error {
+	tx, err := c.Repositorio.ConsultarTransacaoCoordenada(id)
+	if err != nil {
+		return err
+	}
+	if tx.Passageiro != passageiro {
+		return fmt.Errorf("somente o passageiro da reserva pode cancelar")
+	}
+	if tx.Cancelada {
+		return nil
+	}
+	if tx.Decisao != estado.DecisaoConfirmar || tx.Estado != estado.CoordenacaoConcluida {
+		return fmt.Errorf("somente uma reserva confirmada pode ser cancelada")
+	}
+	// Verifica o escrow antes de apagar assentos. Uma reserva totalmente paga
+	// não pode ser cancelada; confirmar e cancelar usam o mesmo lock por reserva.
+	if c.Financeiro != nil {
+		if err := c.Financeiro.ValidarCancelamento(ctx, id); err != nil {
+			return err
+		}
+	}
+	if err := c.Repositorio.IniciarCancelamentoCoordenado(id); err != nil {
+		return err
+	}
+	for _, participante := range tx.Participantes {
+		if participante.Cancelado {
+			continue
+		}
+		if participante.ReservaID <= 0 {
+			return fmt.Errorf("reserva local ausente para empresa %s", participante.EmpresaID)
+		}
+		if participante.EmpresaID == c.Repositorio.EmpresaID() {
+			if err := c.Repositorio.CancelarReservaSeExistir(participante.ReservaID, passageiro); err != nil {
+				return err
+			}
+		} else {
+			var resposta protocolo.TransacaoParticipanteResposta
+			dados := protocolo.CancelarReservaCoordenadaDados{ReservaID: participante.ReservaID, Passageiro: passageiro}
+			if err := c.chamarPeer(ctx, participante.EmpresaID, id, "cancelar", dados, &resposta); err != nil {
+				return err
+			}
+			if resposta.TransacaoID != id || resposta.EmpresaID != participante.EmpresaID || resposta.Estado != "CANCELADA" {
+				return fmt.Errorf("resposta de cancelamento inconsistente da empresa %s", participante.EmpresaID)
+			}
+		}
+		if err := c.Repositorio.RegistrarParticipanteCancelado(id, participante.EmpresaID); err != nil {
+			return err
+		}
+	}
+	if c.Financeiro != nil {
+		if err := c.Financeiro.CancelarReserva(ctx, id, passageiro); err != nil {
+			return fmt.Errorf("reservas removidas; reembolso financeiro pendente: %w", err)
+		}
+	}
+	return c.Repositorio.MarcarTransacaoCoordenadaCancelada(id)
+}
+
+func financialLegID(trecho dominio.Trecho) string {
+	return fmt.Sprintf("%s/%s/%d", trecho.EmpresaID, trecho.IDCarona, trecho.Indice)
+}
+
 func (c *Coordenador) montarResposta(id string) protocolo.CoordenarReservaResposta {
 	tx, err := c.Repositorio.ConsultarTransacaoCoordenada(id)
 	if err != nil {
@@ -504,22 +677,32 @@ func (c *Coordenador) montarResposta(id string) protocolo.CoordenarReservaRespos
 		Decisao:     string(tx.Decisao),
 		Mensagem:    tx.Motivo,
 	}
-	switch {
-	case tx.Decisao == estado.DecisaoNenhuma:
-		resposta.Estado = "PREPARANDO"
-	case tx.Decisao == estado.DecisaoConfirmar && tx.Estado == estado.CoordenacaoConcluida:
-		resposta.Estado = "CONFIRMADA"
-	case tx.Decisao == estado.DecisaoConfirmar:
-		resposta.Estado = "PENDENTE_CONFIRMAR"
-	case tx.Decisao == estado.DecisaoAbortar && tx.Estado == estado.CoordenacaoConcluida:
-		resposta.Estado = "ABORTADA"
-	case tx.Decisao == estado.DecisaoAbortar:
-		resposta.Estado = "PENDENTE_ABORTAR"
+	if tx.Cancelada {
+		resposta.Estado = "CANCELADA"
+		return resposta
+	}
+	if tx.CancelamentoIniciado {
+		resposta.Estado = "CANCELAMENTO_PENDENTE"
+	} else {
+		switch {
+		case tx.Decisao == estado.DecisaoNenhuma:
+			resposta.Estado = "PREPARANDO"
+		case tx.Decisao == estado.DecisaoConfirmar && tx.Estado == estado.CoordenacaoConcluida:
+			resposta.Estado = "CONFIRMADA"
+		case tx.Decisao == estado.DecisaoConfirmar:
+			resposta.Estado = "PENDENTE_CONFIRMAR"
+		case tx.Decisao == estado.DecisaoAbortar && tx.Estado == estado.CoordenacaoConcluida:
+			resposta.Estado = "ABORTADA"
+		case tx.Decisao == estado.DecisaoAbortar:
+			resposta.Estado = "PENDENTE_ABORTAR"
+		}
 	}
 
 	for _, participante := range tx.Participantes {
 		pendente := false
-		if tx.Decisao == estado.DecisaoConfirmar {
+		if tx.CancelamentoIniciado {
+			pendente = !participante.Cancelado
+		} else if tx.Decisao == estado.DecisaoConfirmar {
 			pendente = !participante.Confirmado
 		} else if tx.Decisao == estado.DecisaoAbortar {
 			pendente = participante.PreparacaoTentada && !participante.Abortado
@@ -586,12 +769,14 @@ func trechosParaDados(it dominio.Itinerario) []protocolo.TrechoDados {
 	trechos := make([]protocolo.TrechoDados, len(it.Passos))
 	for i, trecho := range it.Passos {
 		trechos[i] = protocolo.TrechoDados{
-			EmpresaID: trecho.EmpresaID,
-			IDCarona:  trecho.IDCarona,
-			Indice:    trecho.Indice,
-			Origem:    string(trecho.Origem),
-			Destino:   string(trecho.Destino),
-			Preco:     trecho.Preco,
+			EmpresaID:         trecho.EmpresaID,
+			IDCarona:          trecho.IDCarona,
+			Indice:            trecho.Indice,
+			Origem:            string(trecho.Origem),
+			Destino:           string(trecho.Destino),
+			Preco:             trecho.Preco,
+			Motorista:         trecho.Motorista,
+			CarteiraMotorista: trecho.CarteiraMotorista,
 		}
 	}
 	return trechos

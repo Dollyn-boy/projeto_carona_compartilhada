@@ -190,7 +190,8 @@ func menuMotorista(conexao *clientenet.Conexao, leitor *bufio.Reader) {
 		fmt.Println("1. Publicar uma carona")
 		fmt.Println("2. Consultar minhas caronas")
 		fmt.Println("3. Cancelar uma carona")
-		fmt.Println("4. Encerrar conexão")
+		fmt.Println("4. Consultar saldo VJC")
+		fmt.Println("5. Encerrar conexão")
 
 		switch lerInt(leitor, "Escolha: ") {
 		case 1:
@@ -200,6 +201,8 @@ func menuMotorista(conexao *clientenet.Conexao, leitor *bufio.Reader) {
 		case 3:
 			cancelarCarona(conexao, leitor)
 		case 4:
+			consultarSaldo(conexao)
+		case 5:
 			fmt.Println("Até mais!")
 			return
 		default:
@@ -302,7 +305,9 @@ func menuPassageiro(conexao *clientenet.Conexao, leitor *bufio.Reader, usuario s
 		fmt.Println("2. Confirmar reserva (de uma busca recente)")
 		fmt.Println("3. Consultar minhas reservas")
 		fmt.Println("4. Cancelar reserva")
-		fmt.Println("5. Encerrar conexão")
+		fmt.Println("5. Confirmar trecho concluído (libera pagamento ao motorista)")
+		fmt.Println("6. Consultar saldo VJC")
+		fmt.Println("7. Encerrar conexão")
 
 		switch lerInt(leitor, "Escolha: ") {
 		case 1:
@@ -314,6 +319,10 @@ func menuPassageiro(conexao *clientenet.Conexao, leitor *bufio.Reader, usuario s
 		case 4:
 			cancelarReserva(conexao, leitor)
 		case 5:
+			confirmarTrecho(conexao, leitor)
+		case 6:
+			consultarSaldo(conexao)
+		case 7:
 			fmt.Println("Até mais!")
 			return
 		default:
@@ -436,6 +445,9 @@ func confirmarReserva(conexao *clientenet.Conexao, leitor *bufio.Reader, usuario
 		fmt.Printf("Reserva distribuida confirmada! Transacao=%s\n", resultado.TransacaoID)
 		for _, reserva := range resultado.Reservas {
 			fmt.Printf("  Empresa=%s reserva local ID=%d\n", reserva.EmpresaID, reserva.ID)
+			for _, trecho := range reserva.Trechos {
+				fmt.Printf("    %s -> %s | ID do trecho para confirmação: %s\n", trecho.Origem, trecho.Destino, idFinanceiroTrecho(trecho))
+			}
 		}
 		removerChaveReservaPendente(chaveSolicitacao)
 	case "ABORTADA":
@@ -476,21 +488,20 @@ func consultarReservas(conexao *clientenet.Conexao) {
 	for _, r := range resultado.Reservas {
 		var partes []string
 		for _, t := range r.Trechos {
-			partes = append(partes, fmt.Sprintf("%s->%s (carona %s)", t.Origem, t.Destino, t.IDCarona))
+			partes = append(partes, fmt.Sprintf("%s->%s (carona %s; trecho %s)", t.Origem, t.Destino, t.IDCarona, idFinanceiroTrecho(t)))
 		}
 		fmt.Printf("  [Empresa %s | Reserva %d | Transacao %s] %s\n", r.EmpresaID, r.ID, r.TransacaoID, strings.Join(partes, "  |  "))
 	}
 }
 
 func cancelarReserva(conexao *clientenet.Conexao, leitor *bufio.Reader) {
-	empresaID := lerLinha(leitor, "Empresa proprietaria da reserva (conforme consulta): ")
-	id := lerInt(leitor, "ID local da reserva: ")
-	transacaoID := lerLinha(leitor, "ID da transacao distribuida (vazio para reserva local antiga): ")
-	dados, _ := json.Marshal(protocolo.CancelarReservaDados{
-		IDReserva:   id,
-		EmpresaID:   empresaID,
-		TransacaoID: transacaoID,
-	})
+	transacaoID := lerLinha(leitor, "ID da transação distribuída (consulte suas reservas; vazio para reserva local antiga): ")
+	dadosCancelamento := protocolo.CancelarReservaDados{TransacaoID: transacaoID}
+	if transacaoID == "" {
+		dadosCancelamento.EmpresaID = lerLinha(leitor, "Empresa proprietária da reserva: ")
+		dadosCancelamento.IDReserva = lerInt(leitor, "ID local da reserva: ")
+	}
+	dados, _ := json.Marshal(dadosCancelamento)
 
 	resp, err := conexao.Enviar(protocolo.Requisicao{Tipo: "cancelar_reserva", IDRequisicao: novoIDRequisicao(), Dados: dados})
 	if err != nil {
@@ -502,6 +513,52 @@ func cancelarReserva(conexao *clientenet.Conexao, leitor *bufio.Reader) {
 		return
 	}
 	fmt.Println("Reserva cancelada.")
+}
+
+func idFinanceiroTrecho(t protocolo.TrechoDados) string {
+	return fmt.Sprintf("%s/%s/%d", t.EmpresaID, t.IDCarona, t.Indice)
+}
+
+func confirmarTrecho(conexao *clientenet.Conexao, leitor *bufio.Reader) {
+	transacaoID := lerLinha(leitor, "ID da transação da reserva: ")
+	idTrecho := lerLinha(leitor, "ID do trecho (empresa/carona/índice, exibido nas reservas): ")
+	dados, err := json.Marshal(protocolo.ConfirmarTrechoDados{TransacaoID: transacaoID, IDTrecho: idTrecho})
+	if err != nil {
+		fmt.Println("erro ao preparar confirmação:", err)
+		return
+	}
+	resp, err := conexao.Enviar(protocolo.Requisicao{Tipo: "confirmar_trecho", IDRequisicao: novoIDRequisicao(), Dados: dados})
+	if err != nil {
+		fmt.Println("erro de rede; consulte novamente a reserva antes de repetir:", err)
+		return
+	}
+	if resp.Status != "ok" {
+		fmt.Println("Erro:", resp.Motivo)
+		return
+	}
+	fmt.Println("Trecho confirmado. O pagamento correspondente foi liberado ao motorista.")
+}
+
+func consultarSaldo(conexao *clientenet.Conexao) {
+	resp, err := conexao.Enviar(protocolo.Requisicao{Tipo: "consultar_saldo", IDRequisicao: novoIDRequisicao(), Dados: json.RawMessage(`{}`)})
+	if err != nil {
+		fmt.Println("erro de rede:", err)
+		return
+	}
+	if resp.Status != "ok" {
+		fmt.Println("Erro:", resp.Motivo)
+		return
+	}
+	var saldo struct {
+		Carteira      string  `json:"carteira"`
+		DisponivelVJC float64 `json:"disponivel_vjc"`
+		BloqueadoVJC  float64 `json:"bloqueado_vjc"`
+	}
+	if err := json.Unmarshal(resp.Dados, &saldo); err != nil {
+		fmt.Println("resposta inesperada do servidor:", err)
+		return
+	}
+	fmt.Printf("Carteira: %s\nDisponível: %.2f VJC\nBloqueado: %.2f VJC\n", saldo.Carteira, saldo.DisponivelVJC, saldo.BloqueadoVJC)
 }
 
 func lerLinha(leitor *bufio.Reader, prompt string) string {

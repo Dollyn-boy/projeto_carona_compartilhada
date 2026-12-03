@@ -1,208 +1,111 @@
-# Arquitetura de integração — VaiJunto + Hyperledger Fabric
+# Arquitetura — VaiJunto e Hyperledger Fabric
 
 ## 1. Visão geral
 
-A Fase 3 adiciona um ledger permissionado ao sistema existente. A regra principal é **não substituir a Fase 2**: o servidor Go continua gerenciando caronas, assentos, sessões e coordenação operacional. O Fabric passa a manter o estado financeiro compartilhado e os eventos de reputação.
+A Fase 3 adiciona um ledger permissionado para registrar estado financeiro compartilhado. A Fase 2 continua responsável por caronas, assentos, busca distribuída e coordenação operacional.
 
 ```mermaid
 flowchart LR
-    C[Cliente VaiJunto] -->|TCP / JSON| R[internal/rede]
-    R --> P[internal/protocolo]
-    P --> U[internal/casosdeuso]
-    U --> S[internal/consorcio + internal/estado]
-    S -->|HTTP / REST| O[Outras empresas VaiJunto]
-    U --> L[internal/ledger]
-    L -->|Fabric Gateway / gRPC| G[Peer Gateway da organização]
-    G --> E[Endosso dos peers exigidos]
-    E --> Q[Ordering Service Raft]
-    Q --> B[Blocos do canal vaijunto]
-    B --> PA[Peer OrgA]
-    B --> PB[Peer OrgB]
-    B --> PC[Peer OrgC]
+    C[Cliente VaiJunto] --> R[Servidor Go TCP/JSON]
+    R --> U[Casos de uso]
+    U --> S[Consórcio e repositórios JSON]
+    S <-->|HTTP/REST| P[Servidores das empresas]
+    U --> C[Coordenador de reservas] --> L[ledger.Ledger]
+    L --> A[Adaptador Fabric]
+    A --> G[Fabric Gateway]
+    G --> E[Peers / endosso]
+    E --> O[Ordering Service]
+    O --> B[Blocos do canal]
 ```
 
-O caminho TCP/REST existente continua sendo usado para busca e disponibilidade. O caminho Gateway/Fabric é usado para saldo, transferência, escrow, pagamento, cancelamento e reputação.
+**Estado atual:** o servidor pode criar o Gateway, cofre e serviço financeiro na inicialização. O coordenador usa a interface `ledger.Ledger` para bloquear o escrow entre a preparação e a confirmação operacional, pagar pernas e reembolsar o restante no cancelamento. Os testes automatizados dessa integração usam um ledger falso; a execução com uma rede Fabric real permanece como validação pendente.
 
-## 2. Responsabilidade de cada componente
+## 2. Responsabilidades
 
-| Componente | Responsabilidade | Continua na Fase 3? |
-|---|---|---|
-| `internal/rede` | Entrada TCP dos clientes e despacho de requisições | Sim, sem mudança conceitual. |
-| `internal/protocolo` | Mensagens TCP e DTOs REST | Sim; serão adicionadas mensagens financeiras quando necessário. |
-| `internal/casosdeuso` | Fluxos de aplicação e sessão | Sim; passa a orquestrar chamadas ao ledger. |
-| `internal/dominio` | Caronas, trechos, reservas e regras operacionais | Sim; não armazenará saldo financeiro. |
-| `internal/estado` | Repositório JSON, assentos e estado de recuperação | Sim; receberá estados da saga de integração. |
-| `internal/consorcio` | Busca e coordenação operacional entre empresas | Sim; será estendido para coordenar a reserva com o escrow. |
-| `internal/ledger` | Interface neutra entre os casos de uso e o serviço de ledger | Novo. |
-| `internal/ledger/fabric` | Implementação da interface usando Fabric Gateway Go | Novo, ainda não implementado. |
-| `fabric/chaincode/vaijunto-ledger` | Regras financeiras e de reputação executadas no Fabric | Novo, ainda não implementado. |
-| `fabric/network` | Configuração da rede, organizações, peers, orderers e canal | Novo, ainda não implementado. |
+| Componente | Responsabilidade atual |
+|---|---|
+| `internal/rede` | Entrada TCP e despacho de requisições |
+| `internal/protocolo` | Mensagens TCP/JSON |
+| `internal/casosdeuso` | Fluxos de aplicação e sessão |
+| `internal/dominio` | Usuários, caronas, trechos e reservas operacionais |
+| `internal/estado` | Persistência local e estados operacionais em JSON |
+| `internal/api` | Endpoints REST entre as empresas |
+| `internal/consorcio` | Busca distribuída e coordenação operacional |
+| `internal/ledger` | Contrato de domínio, valores e assinaturas Ed25519 |
+| `internal/ledger/fabric` | Adaptador para o Gateway, consultas e submissões |
+| `fabric/chaincode/vaijunto-ledger` | Regras de carteira, transferência e escrow |
 
-## 3. Fronteira de dados
+O JSON local não deve ser fonte de verdade do saldo. O Fabric não armazena senhas, chaves privadas, informações pessoais ou dados completos das caronas.
 
-### No JSON local de cada empresa
-
-- usuários e autenticação local;
-- caronas publicadas e rotas;
-- assentos disponíveis;
-- reservas operacionais;
-- preparação/confirmacão/aborto dos participantes;
-- log da coordenação e etapas pendentes da saga.
-
-### No ledger Fabric compartilhado
-
-- endereço e chave pública das carteiras;
-- saldo disponível, saldo bloqueado e nonce;
-- transferências;
-- escrows associados às reservas;
-- pernas e destinatários dos pagamentos;
-- liquidações, reembolsos e retenções;
-- eventos assinados de reputação e ocorrências.
-
-Não duplicar o saldo no JSON. O JSON pode guardar cache/recibo para recuperação, mas o saldo válido é sempre consultado no ledger.
-
-## 4. Fluxo de reserva com escrow
+## 3. Fluxo financeiro implementado no chaincode
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Passageiro
-    participant A as Servidor coordenador
-    participant B as Servidor empresa B
-    participant C as Servidor empresa C
-    participant F as Fabric / chaincode
-
-    Passageiro->>A: confirmar reserva (itinerário + assinatura)
-    A->>A: Persistir intenção e ID idempotente
-    A->>A: Preparar assentos locais
-    A->>B: POST /preparar
-    B-->>A: PREPARADA
-    A->>C: POST /preparar
-    C-->>A: PREPARADA
-    A->>F: BloquearReserva(total + pernas + assinatura)
-    F->>F: Validar assinatura, nonce, saldo e soma das pernas
-    F-->>A: Escrow confirmado + TxID
-    A->>A: Persistir decisão de confirmar
-    A->>B: POST /confirmar
-    B-->>A: CONFIRMADA
-    A->>C: POST /confirmar
-    C-->>A: CONFIRMADA
-    A->>A: Persistir coordenação concluída
-    A-->>Passageiro: Reserva confirmada
-```
-
-Se o bloqueio de crédito falhar definitivamente, o coordenador aborta as preparações de assento. Se a chamada ao Fabric terminar em timeout, o servidor consulta a operação pelo ID idempotente: não pode presumir que a transação falhou. Se o escrow foi confirmado e um peer operacional ficou indisponível, a reserva fica pendente e a recuperação continua tentando confirmar os participantes; não se libera o valor apenas por timeout.
-
-## 5. Fluxo de conclusão e pagamento
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor MotoristaA as Motorista da perna A
-    actor MotoristaB as Motorista da perna B
-    participant FA as Aplicação VaiJunto
+    participant A as Adaptador Go
     participant F as Chaincode Fabric
+    participant D as Carteira do motorista
 
-    MotoristaA->>FA: confirmar conclusão da perna A
-    FA->>F: ConfirmarTrechoConcluido(A, assinatura A)
-    F->>F: Validar carteira e registrar conclusão A
-    F-->>FA: Perna A concluída; escrow permanece bloqueado
-    MotoristaB->>FA: confirmar conclusão da perna B
-    FA->>F: ConfirmarTrechoConcluido(B, assinatura B)
-    F->>F: Validar carteira e registrar conclusão B
-    F->>F: Todas as pernas concluídas: liquidar escrow
-    F->>F: Creditar todos os motoristas atomicamente
-    F-->>FA: Escrow liquidado + TxID
+    Passageiro->>A: Solicitar reserva autenticado
+    A->>A: Assinar bloqueio com chave no cofre
+    A->>F: CreateEscrow(total + pernas + nonce + assinatura)
+    F->>F: Validar soma, saldo, assinatura e nonce
+    F->>F: Bloquear total no escrow único
+    F-->>A: Recibo + TxID
+    Passageiro->>A: Confirmar trecho A autenticado
+    A->>A: Assinar com chave do passageiro no cofre
+    A->>F: CompleteEscrowLeg(reserva, trecho A)
+    F->>F: Validar passageiro, nonce e perna
+    F->>D: Creditar somente o valor da perna A
+    F-->>A: Recibo + saldo restante no escrow
+    Passageiro->>A: Confirmar trecho B ou cancelar
+    A->>A: Assinar com chave do cofre
+    A->>F: CompleteEscrowLeg(...) ou RefundEscrow(...)
 ```
 
-A última confirmação dispara a liquidação de todas as pernas em uma transação Fabric. A soma dos créditos deve ser igual ao escrow. A operação é idempotente: repetir uma confirmação não efetua um segundo pagamento.
+### Bloqueio
 
-## 6. Fluxo de cancelamento
+Uma reserva usa um único escrow. Após a solicitação autenticada do passageiro, o serviço assina o total e a lista de pernas usando a chave custodial no cofre. O chaincode valida soma, IDs, carteiras, saldo e nonce antes de bloquear o valor.
 
-O cancelamento terá duas partes coordenadas:
+### Pagamento por trecho
 
-1. a camada operacional cancela a reserva em todas as empresas envolvidas;
-2. o chaincode aplica a política única, liberando o reembolso e as retenções a partir do escrow.
+O passageiro autenticado confirma cada trecho no cliente; o serviço usa a chave custodial correspondente para assinar a operação. A carteira do motorista não é informada como destino livre na requisição: o chaincode obtém o destinatário da perna previamente armazenada. Só aquela perna é paga, e a mesma perna não pode ser paga duas vezes.
 
-Como essas operações não compartilham uma transação ACID, a aplicação persiste a decisão, os participantes, o ID da operação Fabric e as etapas concluídas. A recuperação repete chamadas idempotentes até alcançar um resultado estável. O cancelamento de itinerário distribuído ainda precisa ser implementado na Fase 3.
+### Cancelamento
 
-A fórmula de reembolso/retensão será definida em `docs/decisoes-ledger.md` quando o grupo aprovar os percentuais e prazos; este documento não estabelece valores arbitrários.
+O passageiro que criou o escrow assina `RefundEscrow`. O restante ainda bloqueado é devolvido integralmente; valores de pernas anteriormente concluídas continuam pagos. Não há multa ou retenção no MVP.
 
-## 7. Política de identidade
+## 4. IDs e recuperação
 
-Há dois níveis de identidade:
+`IDReserva` é a chave global do escrow. Cada ação financeira tem seu próprio `IDOperacao`, que deve permanecer estável em retries.
 
-| Identidade | Quem representa | Onde é usada |
-|---|---|---|
-| Conta local VaiJunto | Login e permissões da aplicação numa empresa | JSON local e sessão TCP. |
-| Carteira Ed25519 | Usuário global no consórcio | Assinatura de transferência, bloqueio, conclusão, cancelamento e reputação. |
-| Certificado MSP Fabric | Empresa/aplicação que acessa a rede | Conexão Gateway, endosso e autorização organizacional. |
+O adaptador aguarda o commit do Gateway. Quando a submissão retorna erro/timeout, consulta `GetOperation` pelo mesmo ID. Se não conseguir determinar o resultado, retorna `CommitDesconhecidoError`; o chamador deve reconciliar a operação e não criar um novo ID por tentativa.
 
-A aplicação não deve receber ou armazenar a chave privada de usuário. O servidor usa sua identidade MSP para conectar ao Fabric; a autorização do usuário é comprovada separadamente pela assinatura Ed25519 enviada com a operação.
+## 5. Saga entre JSON e Fabric
 
-## 8. Estratégia de recuperação
+A reserva operacional e o escrow são persistidos em sistemas diferentes e não compartilham uma transação ACID. O coordenador implementa uma saga persistida:
 
-O ledger Fabric e o JSON local são sistemas separados. A aplicação usará estados persistidos e IDs idempotentes, por exemplo:
+1. prepara os assentos nos participantes;
+2. obtém preço e carteiras dos motoristas diretamente dos repositórios das empresas;
+3. bloqueia o escrow usando o ID global da reserva;
+4. confirma as reservas operacionais;
+5. paga cada perna após confirmação do passageiro;
+6. ao cancelar, registra a intenção, cancela cada participante e reembolsa o saldo restante;
+7. retoma etapas pendentes consultando o estado/IDs idempotentes.
 
-```text
-PREPARANDO_ASSENTOS
-    -> ASSENTOS_PREPARADOS
-    -> ESCROW_SOLICITADO
-    -> ESCROW_CONFIRMADO
-    -> CONFIRMANDO_RESERVAS
-    -> CONCLUIDA
-```
+O estado da coordenação e os ACKs de cancelamento são armazenados no JSON da empresa coordenadora. O servidor tenta recuperar pendências na inicialização e a cada cinco segundos. Essa recuperação depende da preservação do arquivo da coordenadora e do retorno dos participantes. Os testes locais usam um serviço financeiro falso; o mesmo fluxo ainda precisa ser testado com o Fabric real.
 
-Estados de erro/retomada devem distinguir pelo menos:
+## 6. Identidades
 
-- operação não submetida;
-- submissão com resultado desconhecido;
-- transação Fabric confirmada e válida;
-- transação Fabric confirmada, mas inválida;
-- participantes operacionais pendentes;
-- compensação financeira pendente.
+- **Conta local:** login e autorização na empresa.
+- **Carteira Ed25519:** endereço global e assinatura financeira do usuário.
+- **Certificado MSP:** identidade da organização/aplicação no acesso ao Fabric Gateway.
 
-Não criar uma segunda transação financeira se a primeira pode ter sido confirmada. Consultar o estado pelo ID idempotente ou TxID e continuar a partir do ponto persistido.
+No MVP local, a carteira é custodial: a chave privada Ed25519 fica em um arquivo AES-GCM protegido por uma chave mestra fornecida no ambiente do servidor. O protocolo TCP nunca recebe a chave privada e o JSON do usuário guarda somente o endereço público. Essa solução simplifica a demonstração, mas coloca a custódia sob responsabilidade da empresa; para produção, deve ser substituída por carteira do usuário, HSM ou serviço de custódia aprovado.
 
-## 9. Estrutura de diretórios proposta
+## 7. Topologia de desenvolvimento e alvo
 
-```text
-projeto_carona_compartilhada/
-├── cmd/
-│   ├── cliente/
-│   └── servidor/
-├── internal/
-│   ├── api/
-│   ├── casosdeuso/
-│   ├── clientenet/
-│   ├── concorrencia/
-│   ├── consorcio/
-│   ├── dominio/
-│   ├── estado/
-│   ├── ledger/
-│   │   ├── ledger.go
-│   │   └── fabric/              # adaptador Gateway a implementar
-│   ├── protocolo/
-│   └── rede/
-├── fabric/
-│   ├── network/                 # configuração da rede Fabric
-│   └── chaincode/
-│       └── vaijunto-ledger/     # contrato inteligente Go
-├── docs/
-│   ├── decisoes-ledger.md
-│   ├── checklist-fase3.md
-│   └── arquitetura-ledger-fabric.md
-├── docker/
-└── docker-compose.yml
-```
+O teste local pode usar `fabric-samples/test-network`. O cliente Gateway real é ativado com `go run -tags fabric ./cmd/servidor`. A rede-alvo do consórcio exige três organizações, peers, canal, políticas de endosso e ordenação distribuída definidos separadamente. Não considerar certificados do test-network ou a sua topologia como configuração de produção.
 
-## 10. Desenvolvimento mínimo por incrementos
-
-1. Rodar a rede oficial de exemplo sem integrar o VaiJunto.
-2. Implantar um chaincode mínimo de carteiras e transferências.
-3. Criar o adaptador Gateway Go e fazer uma consulta/transferência a partir da aplicação.
-4. Acrescentar escrow e pagamentos após conclusão.
-5. Integrar a saga da reserva distribuída e o cancelamento.
-6. Acrescentar reputação e testes de recuperação.
-
-Não adicionar Kafka, Ethereum, um blockchain próprio ou um segundo serviço de consenso. Não persistir saldos no JSON como fonte de verdade. Não espalhar chamadas Fabric pelos pacotes de domínio.
+A hipótese inicial é Raft/CFT. Se o requisito for tolerar participantes maliciosos no consenso, a escolha precisa ser revista; Raft não oferece BFT.

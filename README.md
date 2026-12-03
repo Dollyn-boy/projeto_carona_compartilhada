@@ -94,9 +94,9 @@ internal/
   api/
   consorcio/
   clientenet/
-  ledger/           interface neutra para o ledger (Fase 3)
+  ledger/           interface, serviço financeiro, cofre e adaptador Fabric
 
-fabric/            rede Fabric e chaincode (estrutura inicial da Fase 3)
+fabric/            rede Fabric e chaincode do VaiJunto
 docker/            Dockerfiles
 docs/             documentação da API entre empresas
 test/carga/       testes de concorrência e carga
@@ -119,7 +119,10 @@ docker compose ps
 O Compose inicia as empresas A, B e C e o cliente, conforme definido em
 `docker-compose.yml`. Cada servidor deve ter um `VAIJUNTO_EMPRESA_ID` próprio,
 um arquivo/volume de dados independente e os outros dois servidores configurados
-em `VAIJUNTO_PEERS`.
+em `VAIJUNTO_PEERS`. Para habilitar o ledger, execute os servidores com a tag
+Go `fabric` e configure as variáveis financeiras descritas em
+[`docs/testes-fase3.md`](docs/testes-fase3.md). O `docker-compose.yml` padrão
+continua sendo o cenário distribuído sem Fabric.
 
 Dentro da rede Docker, os peers devem usar os nomes dos serviços:
 
@@ -231,37 +234,43 @@ go build ./...
   containers, mas preserva os volumes; `docker compose down -v` também os apaga.
 - Uma reserva distribuída em estado `PENDENTE_CONFIRMAR` ou `PENDENTE_ABORTAR`
   ainda não terminou em todos os participantes.
-- O cancelamento de itinerários distribuídos não está implementado nesta versão.
-- A recuperação depende do retorno da coordenadora e da preservação de seu
-  volume de dados.
+- O cancelamento distribuído é global: usa o ID da transação, registra ACKs por
+  participante e pode ficar em `CANCELAMENTO_PENDENTE` até os servidores voltarem.
+- A recuperação é tentada na inicialização e a cada cinco segundos; depende do
+  retorno dos participantes e da preservação do arquivo da coordenadora.
 - A comunicação entre empresas não possui autenticação criptográfica adequada;
   execute os testes somente em rede confiável, não exponha as portas à Internet.
 
 ## Fase 3 — Ledger compartilhado com Hyperledger Fabric
 
-A Fase 3 adicionará uma rede permissionada Fabric para saldos, transferências,
-escrow de reservas, pagamentos após a conclusão das viagens, cancelamentos e
-reputação. A Fase 2 permanece responsável por caronas, assentos, busca e
-coordenação operacional. Nesta versão, o chaincode inicial `vaijunto-ledger`
-foi criado em `fabric/chaincode/vaijunto-ledger/chaincode-go/`, mas ainda não
-foi integrado ao servidor VaiJunto nem implantado na rede definitiva de três
-organizações. A interface `internal/ledger` permanece como fronteira planejada
-para essa integração.
+A aplicação possui um MVP financeiro integrado em código: cada usuário recebe
+uma carteira Ed25519 registrada no Fabric, com a chave privada mantida em um
+cofre AES-GCM local do servidor; a reserva distribuída bloqueia um escrow único;
+o passageiro confirma cada trecho para pagar somente o motorista correspondente;
+e o cancelamento global reembolsa o saldo restante sem multa. O coordenador
+persiste a saga no JSON e tenta recuperar operações pendentes.
 
-Documentos de implementação:
+O ledger é opcional. Para habilitá-lo, compile o servidor com `-tags fabric` e
+configure `VAIJUNTO_LEDGER_ENABLED=1`, `VAIJUNTO_WALLET_MASTER_KEY` e as variáveis
+do Fabric Gateway. O roteiro completo está em `docs/testes-fase3.md`.
 
-- `docs/decisoes-ledger.md`: decisões de moeda, identidade, consenso e regras.
-- `docs/checklist-fase3.md`: etapas e critérios de conclusão.
-- `docs/arquitetura-ledger-fabric.md`: componentes, fronteiras de dados e fluxos.
-- `docs/ambiente-fabric-wsl2.md`: preparação do ambiente Windows 11 + WSL2.
-- `docs/entrega-chaincode-vaijunto-ledger.md`: conteúdo e situação da primeira versão do contrato.
-- `fabric/README.md`: preparação da rede e implantação do chaincode.
+**Taxa de demonstração:** `VAIJUNTO_BRL_POR_VJC_CENTAVOS=100` significa 1 VJC =
+R$ 1,00 e é apenas uma hipótese configurável para testes. O crédito inicial via
+`VAIJUNTO_LEDGER_CREDITO_INICIAL` usa `Mint` de laboratório e não representa
+emissão econômica aprovada. O cofre custodial também é simplificação de MVP,
+não solução de produção.
 
-**Preço das caronas:** `Carona.Preco` é o valor total da carona em reais
-(`float64`), normalizado para duas casas decimais e dividido entre todos os
-trechos adjacentes da rota. O último trecho recebe eventual resto de centavos,
-preservando a soma do preço total. O preço do itinerário é a soma dos trechos
-utilizados. Na futura integração financeira, esse valor será convertido para
-unidades inteiras de VJC conforme uma taxa de conversão ainda a ser definida.
-O saldo válido será mantido no Fabric, não duplicado como fonte de verdade no
-JSON local.
+Os testes locais da aplicação usam um ledger falso; a validação do Gateway real
+e do chaincode exige dependências baixadas, `test-network` ativa e implantação
+do chaincode atualizado. A rede definitiva de três organizações, a governança
+de emissão e a custódia de produção ainda não fazem parte desta entrega.
+
+Documentos:
+
+- `docs/decisoes-ledger.md`: regras financeiras, unidades e hipóteses.
+- `docs/checklist-fase3.md`: status das etapas.
+- `docs/arquitetura-ledger-fabric.md`: arquitetura e fluxo de integração.
+- `docs/testes-fase3.md`: roteiro de compilação e testes locais.
+- `docs/ambiente-fabric-wsl2.md`: preparação do Windows 11 + WSL2.
+- `docs/entrega-chaincode-vaijunto-ledger.md`: operações e limitações do chaincode.
+- `fabric/README.md`: preparação da rede e implantação.
