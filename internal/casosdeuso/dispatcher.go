@@ -3,6 +3,7 @@ package casosdeuso
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"vaijunto/internal/consorcio"
@@ -10,6 +11,7 @@ import (
 	"vaijunto/internal/estado"
 	ledgerdomain "vaijunto/internal/ledger"
 	"vaijunto/internal/protocolo"
+	"vaijunto/internal/reputacao"
 )
 
 // Despachar decide o que fazer com uma requisição já parseada,
@@ -22,7 +24,7 @@ func Despachar(
 	sessao *Sessao,
 	req protocolo.Requisicao,
 ) protocolo.Resposta {
-	return despachar(repo, sessao, req, nil, nil)
+	return despachar(repo, sessao, req, nil, nil, nil)
 }
 
 // DespacharComBusca encaminha as requisições para o dispatcher,
@@ -33,7 +35,7 @@ func DespacharComBusca(
 	req protocolo.Requisicao,
 	busca *consorcio.BuscaDistribuida,
 ) protocolo.Resposta {
-	return despachar(repo, sessao, req, busca, nil)
+	return despachar(repo, sessao, req, busca, nil, nil)
 }
 
 // DespacharComServicos habilita o ledger financeiro sem acoplar o protocolo
@@ -45,7 +47,19 @@ func DespacharComServicos(
 	busca *consorcio.BuscaDistribuida,
 	financeiro *ledgerdomain.Service,
 ) protocolo.Resposta {
-	return despachar(repo, sessao, req, busca, financeiro)
+	return despachar(repo, sessao, req, busca, financeiro, nil)
+}
+
+// DespacharComReputacao habilita o armazenamento reputacional local, separado do ledger.
+func DespacharComReputacao(
+	repo *estado.Repositorio,
+	sessao *Sessao,
+	req protocolo.Requisicao,
+	busca *consorcio.BuscaDistribuida,
+	financeiro *ledgerdomain.Service,
+	registros *reputacao.Federado,
+) protocolo.Resposta {
+	return despachar(repo, sessao, req, busca, financeiro, registros)
 }
 
 // despachar centraliza o roteamento das operações.
@@ -57,6 +71,7 @@ func despachar(
 	req protocolo.Requisicao,
 	busca *consorcio.BuscaDistribuida,
 	financeiro *ledgerdomain.Service,
+	registros *reputacao.Federado,
 ) protocolo.Resposta {
 	limiteInatividade := 30 * time.Minute
 
@@ -134,6 +149,12 @@ func despachar(
 	case "consultar_saldo":
 		return tratarConsultarSaldo(sessao.Usuario, req, financeiro)
 
+	case "registrar_reputacao":
+		return tratarRegistrarReputacao(repo, registros, financeiro, sessao.Usuario, req)
+
+	case "consultar_reputacao":
+		return tratarConsultarReputacao(registros, req)
+
 	default:
 		return erro(
 			req,
@@ -155,7 +176,7 @@ func tratarConfirmarTrecho(usuario string, req protocolo.Requisicao, busca *cons
 	if err := busca.Coordenador.ConfirmarTrecho(ctx, dados.TransacaoID, dados.IDTrecho, usuario); err != nil {
 		return erro(req, err.Error())
 	}
-	return ok(req, map[string]string{"mensagem": "trecho confirmado e pagamento registrado"})
+	return ok(req, map[string]string{"mensagem": "trecho confirmado; o pagamento será conjunto quando todos os trechos forem confirmados"})
 }
 
 func tratarConsultarSaldo(usuario string, req protocolo.Requisicao, financeiro *ledgerdomain.Service) protocolo.Resposta {
@@ -175,6 +196,84 @@ func tratarConsultarSaldo(usuario string, req protocolo.Requisicao, financeiro *
 		"disponivel_vjc":      float64(saldo.Disponivel) / 100,
 		"bloqueado_vjc":       float64(saldo.Bloqueado) / 100,
 	})
+}
+
+// tratarRegistrarReputacao atribui a ocorrência ao usuário autenticado; o cliente
+// não pode escolher livremente a identidade do autor.
+func tratarRegistrarReputacao(repo *estado.Repositorio, store *reputacao.Federado, financeiro *ledgerdomain.Service, autor string, req protocolo.Requisicao) protocolo.Resposta {
+	if store == nil {
+		return erro(req, "repositório local de reputação indisponível")
+	}
+	var dados protocolo.RegistrarReputacaoDados
+	if err := json.Unmarshal(req.Dados, &dados); err != nil {
+		return erro(req, "dados de reputação inválidos: "+err.Error())
+	}
+	info, err := repo.ConsultarParticipantesReputacao(dados.TransacaoID)
+	if err != nil {
+		return erro(req, err.Error())
+	}
+	alvoValido := false
+	if autor == info.Passageiro {
+		for _, motorista := range info.Motoristas {
+			if motorista == dados.Avaliado {
+				alvoValido = true
+				break
+			}
+		}
+	} else {
+		motoristaEhParticipante := false
+		for _, motorista := range info.Motoristas {
+			if motorista == autor {
+				motoristaEhParticipante = true
+				break
+			}
+		}
+		alvoValido = motoristaEhParticipante && dados.Avaliado == info.Passageiro
+	}
+	if !alvoValido {
+		return erro(req, "autor e usuário avaliado precisam ser participantes diferentes da mesma reserva")
+	}
+	tipo := strings.ToUpper(strings.TrimSpace(dados.Tipo))
+	if tipo == reputacao.TipoCancelamentoTardio && !info.Cancelada {
+		return erro(req, "cancelamento tardio só pode ser registrado depois do cancelamento da reserva")
+	}
+	if tipo == reputacao.TipoAvaliacao {
+		if financeiro == nil {
+			return erro(req, "a avaliação só pode ser registrada após a liquidação financeira da viagem")
+		}
+		ctx, cancelar := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelar()
+		escrow, err := financeiro.ConsultarEscrow(ctx, dados.TransacaoID)
+		if err != nil || escrow.Estado != "SETTLED" {
+			return erro(req, "a avaliação só pode ser registrada depois que todos os trechos forem concluídos e pagos conjuntamente")
+		}
+	}
+	ctx, cancelar := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelar()
+	registro, avisos, err := store.Adicionar(ctx, reputacao.Registro{
+		ID: req.IDRequisicao, TransacaoID: dados.TransacaoID, Autor: autor,
+		Avaliado: dados.Avaliado, Tipo: dados.Tipo, Nota: dados.Nota, Comentario: dados.Comentario,
+	})
+	if err != nil {
+		return erro(req, err.Error())
+	}
+	return ok(req, map[string]any{"registro": registro, "avisos_replicacao": avisos})
+}
+
+func tratarConsultarReputacao(store *reputacao.Federado, req protocolo.Requisicao) protocolo.Resposta {
+	if store == nil {
+		return erro(req, "repositório local de reputação indisponível")
+	}
+	var dados protocolo.ConsultarReputacaoDados
+	if len(req.Dados) > 0 {
+		if err := json.Unmarshal(req.Dados, &dados); err != nil {
+			return erro(req, "dados de consulta inválidos: "+err.Error())
+		}
+	}
+	ctx, cancelar := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelar()
+	registros, avisos := store.Consultar(ctx, dados.Usuario)
+	return ok(req, map[string]any{"registros": registros, "avisos_replicacao": avisos})
 }
 
 // tratarLogin valida as credenciais e atualiza a sessão.

@@ -339,3 +339,12 @@ func (s *Service) quantiaBRL(value float64) (Quantia, error) {
 func financialLegID(trecho dominio.Trecho) string {
 	return strings.Join([]string{trecho.EmpresaID, trecho.IDCarona, strconv.Itoa(trecho.Indice)}, "/")
 }
+
+// ConsultarEscrow expõe a leitura do estado financeiro da reserva para regras
+// que precisam confirmar, por exemplo, se a liquidação conjunta já ocorreu.
+func (s *Service) ConsultarEscrow(ctx context.Context, idReserva string) (Escrow, error) {
+	if s == nil || s.ledger == nil {
+		return Escrow{}, errors.New("serviço financeiro não inicializado")
+	}
+	return s.ledger.ConsultarEscrow(ctx, idReserva)
+}

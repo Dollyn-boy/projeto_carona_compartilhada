@@ -22,3 +22,12 @@
 /cmd/servidor/dados/dados.json
 /cmd/servidor/dados/carteiras.enc
 /cmd/servidor/dados/carteiras.enc.tmp
+
+# Dados da reputação e configuração/identidades privadas de cada empresa.
+/dados/reputacao.json
+/dados/reputacao-*.json
+/fabric/network/company-data/
+/fabric/network/company-bundles/
+/fabric/network/.env.company
+/fabric/network/.env.local
+/fabric/network/ledger-guard-output/

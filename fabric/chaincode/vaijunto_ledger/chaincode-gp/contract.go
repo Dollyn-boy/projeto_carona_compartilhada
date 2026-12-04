@@ -14,9 +14,10 @@ import (
 	"github.com/hyperledger/fabric-contract-api-go/contractapi"
 )
 
-// MSP administrador exclusivo do ambiente de demonstração. Antes de uma rede
-// real, substituir por configuração de governança e identidade de tesouraria.
-const adminMSP = "Org1MSP"
+// Os três administradores de empresa podem provisionar créditos no ambiente
+// acadêmico. A identidade precisa ter OU=admin no certificado X.509. Em
+// produção, a emissão deve ser limitada a políticas de tesouraria aprovadas.
+var adminMSPs = map[string]bool{"OrgAMSP": true, "OrgBMSP": true, "OrgCMSP": true}
 
 type LedgerContract struct{ contractapi.Contract }
 
@@ -37,6 +38,8 @@ type FinancialLeg struct {
 	Valor             int64  `json:"valor"`
 	Concluida         bool   `json:"concluida"`
 	TxID              string `json:"txId,omitempty"`
+	Liquidada         bool   `json:"liquidada"`
+	PagamentoTxID     string `json:"pagamentoTxId,omitempty"`
 }
 
 type Escrow struct {
@@ -52,16 +55,23 @@ type Escrow struct {
 }
 
 type OperationRecord struct {
-	IDOperacao   string `json:"idOperacao"`
-	Tipo         string `json:"tipo"`
-	IDReserva    string `json:"idReserva,omitempty"`
-	IDTrecho     string `json:"idTrecho,omitempty"`
-	Carteira     string `json:"carteira,omitempty"`
-	Valor        int64  `json:"valor,omitempty"`
-	Estado       string `json:"estado"`
-	Fingerprint  string `json:"fingerprint"`
-	TxID         string `json:"txId"`
-	ConfirmadoEm string `json:"confirmadoEm"`
+	IDOperacao   string         `json:"idOperacao"`
+	Tipo         string         `json:"tipo"`
+	IDReserva    string         `json:"idReserva,omitempty"`
+	IDTrecho     string         `json:"idTrecho,omitempty"`
+	Carteira     string         `json:"carteira,omitempty"`
+	Valor        int64          `json:"valor,omitempty"`
+	Estado       string         `json:"estado"`
+	Fingerprint  string         `json:"fingerprint"`
+	TxID         string         `json:"txId"`
+	ConfirmadoEm string         `json:"confirmadoEm"`
+	Pagamentos   []PayoutRecord `json:"pagamentos,omitempty"`
+}
+
+type PayoutRecord struct {
+	IDTrecho string `json:"idTrecho"`
+	Carteira string `json:"carteira"`
+	Valor    int64  `json:"valor"`
 }
 
 type WalletHistoryEntry struct {
@@ -224,12 +234,27 @@ func verify(publicKeyHex, signatureHex string, payload interface{}) error {
 	return nil
 }
 func requireAdmin(ctx contractapi.TransactionContextInterface) error {
-	msp, err := ctx.GetClientIdentity().GetMSPID()
+	identity := ctx.GetClientIdentity()
+	msp, err := identity.GetMSPID()
 	if err != nil {
 		return err
 	}
-	if msp != adminMSP {
-		return fmt.Errorf("somente o MSP administrativo %s pode executar esta operação", adminMSP)
+	if !adminMSPs[msp] {
+		return fmt.Errorf("MSP %s não participa da governança de emissão", msp)
+	}
+	certificate, err := identity.GetX509Certificate()
+	if err != nil {
+		return fmt.Errorf("não foi possível verificar o certificado administrativo: %w", err)
+	}
+	isAdmin := false
+	for _, organizationalUnit := range certificate.Subject.OrganizationalUnit {
+		if strings.EqualFold(organizationalUnit, "admin") {
+			isAdmin = true
+			break
+		}
+	}
+	if !isAdmin {
+		return fmt.Errorf("a emissão de créditos exige certificado com OU=admin")
 	}
 	return nil
 }
@@ -392,6 +417,8 @@ func (c *LedgerContract) CreateEscrow(ctx contractapi.TransactionContextInterfac
 	for i := range legs {
 		legs[i].Concluida = false
 		legs[i].TxID = ""
+		legs[i].Liquidada = false
+		legs[i].PagamentoTxID = ""
 	}
 	payload := createEscrowPayload{IDOperacao: idOperacao, IDReserva: idReserva, Pagador: pagador, ValorTotal: valorTotal, Pernas: legs, Nonce: nonce}
 	fp, err := fingerprint(payload)
@@ -472,9 +499,10 @@ func (c *LedgerContract) CreateEscrow(ctx contractapi.TransactionContextInterfac
 	return saveOperation(ctx, OperationRecord{IDOperacao: idOperacao, Tipo: "create_escrow", IDReserva: idReserva, Carteira: pagador, Valor: valorTotal, Estado: "CONFIRMADA", Fingerprint: fp})
 }
 
-// CompleteEscrowLeg libera uma única perna após confirmação assinada pelo
-// passageiro que criou o escrow. O crédito é direcionado ao motorista
-// previamente vinculado à perna e não pode ser escolhido pelo solicitante.
+// CompleteEscrowLeg registra a conclusão de um trecho. O valor permanece
+// integralmente bloqueado até que TODOS os trechos sejam confirmados. A
+// confirmação do último trecho credita todos os motoristas em uma única
+// transação Fabric, de forma atômica.
 func (c *LedgerContract) CompleteEscrowLeg(ctx contractapi.TransactionContextInterface, idOperacao, idReserva, idTrecho, passageiro string, nonce uint64, signatureHex string) (string, error) {
 	payload := completeLegPayload{IDOperacao: idOperacao, IDReserva: idReserva, IDTrecho: idTrecho, Passageiro: passageiro, Nonce: nonce}
 	fp, err := fingerprint(payload)
@@ -491,7 +519,7 @@ func (c *LedgerContract) CompleteEscrowLeg(ctx contractapi.TransactionContextInt
 	if err := getJSON(ctx, escrowKey(idReserva), &escrow); err != nil {
 		return "", err
 	}
-	if escrow.Estado != "LOCKED" && escrow.Estado != "PARTIALLY_SETTLED" {
+	if escrow.Estado != "LOCKED" && escrow.Estado != "PARTIALLY_CONFIRMED" {
 		return "", fmt.Errorf("escrow não aceita novas conclusões: %s", escrow.Estado)
 	}
 	if escrow.Pagador != passageiro {
@@ -507,10 +535,10 @@ func (c *LedgerContract) CompleteEscrowLeg(ctx contractapi.TransactionContextInt
 	if legIndex < 0 {
 		return "", fmt.Errorf("trecho %s não pertence à reserva", idTrecho)
 	}
-	leg := escrow.Pernas[legIndex]
-	if leg.Concluida {
+	if escrow.Pernas[legIndex].Concluida {
 		return "", fmt.Errorf("trecho já concluído")
 	}
+
 	var passenger Wallet
 	if err := getJSON(ctx, walletKey(passageiro), &passenger); err != nil {
 		return "", err
@@ -521,27 +549,16 @@ func (c *LedgerContract) CompleteEscrowLeg(ctx contractapi.TransactionContextInt
 	if err := verify(passenger.PublicKeyHex, signatureHex, payload); err != nil {
 		return "", err
 	}
-	var driver Wallet
-	if err := getJSON(ctx, walletKey(leg.CarteiraMotorista), &driver); err != nil {
-		return "", err
-	}
-	if passenger.Locked < leg.Valor || escrow.Restante < leg.Valor {
-		return "", fmt.Errorf("saldo bloqueado inconsistente")
-	}
-	newBalance, err := addAmount(driver.Balance, leg.Valor)
-	if err != nil {
-		return "", err
-	}
 	nextNonce, err := incrementNonce(passenger.NextNonce)
 	if err != nil {
 		return "", err
 	}
-	passenger.Locked -= leg.Valor
-	driver.Balance = newBalance
-	passenger.NextNonce = nextNonce
-	escrow.Restante -= leg.Valor
+
+	confirmationTxID := ctx.GetStub().GetTxID()
 	escrow.Pernas[legIndex].Concluida = true
-	escrow.Pernas[legIndex].TxID = ctx.GetStub().GetTxID()
+	escrow.Pernas[legIndex].TxID = confirmationTxID
+	passenger.NextNonce = nextNonce
+
 	allDone := true
 	for _, current := range escrow.Pernas {
 		if !current.Concluida {
@@ -549,11 +566,50 @@ func (c *LedgerContract) CompleteEscrowLeg(ctx contractapi.TransactionContextInt
 			break
 		}
 	}
+
+	var payouts []PayoutRecord
+	operationState := "AGUARDANDO_DEMAIS_TRECHOS"
 	if allDone {
+		// O total continua bloqueado durante todas as confirmações. O pagamento
+		// conjunto é aplicado apenas agora e dentro da mesma transação do ledger.
+		if passenger.Locked < escrow.ValorTotal || escrow.Restante != escrow.ValorTotal {
+			return "", fmt.Errorf("saldo bloqueado inconsistente antes da liquidação conjunta")
+		}
+		driverUpdates := make(map[string]*Wallet)
+		payouts = make([]PayoutRecord, 0, len(escrow.Pernas))
+		for i := range escrow.Pernas {
+			current := &escrow.Pernas[i]
+			driver, exists := driverUpdates[current.CarteiraMotorista]
+			if !exists {
+				loaded := Wallet{}
+				if err := getJSON(ctx, walletKey(current.CarteiraMotorista), &loaded); err != nil {
+					return "", fmt.Errorf("carteira do motorista %s: %w", current.CarteiraMotorista, err)
+				}
+				driver = &loaded
+				driverUpdates[current.CarteiraMotorista] = driver
+			}
+			newBalance, err := addAmount(driver.Balance, current.Valor)
+			if err != nil {
+				return "", fmt.Errorf("crédito da carteira %s: %w", current.CarteiraMotorista, err)
+			}
+			driver.Balance = newBalance
+			current.Liquidada = true
+			current.PagamentoTxID = confirmationTxID
+			payouts = append(payouts, PayoutRecord{IDTrecho: current.IDTrecho, Carteira: current.CarteiraMotorista, Valor: current.Valor})
+		}
+		for address, driver := range driverUpdates {
+			if err := putJSON(ctx, walletKey(address), driver); err != nil {
+				return "", err
+			}
+		}
+		passenger.Locked -= escrow.ValorTotal
+		escrow.Restante = 0
 		escrow.Estado = "SETTLED"
+		operationState = "LIQUIDACAO_CONJUNTA_CONFIRMADA"
 	} else {
-		escrow.Estado = "PARTIALLY_SETTLED"
+		escrow.Estado = "PARTIALLY_CONFIRMED"
 	}
+
 	escrow.AtualizadoEm, err = txTimestamp(ctx)
 	if err != nil {
 		return "", err
@@ -561,17 +617,18 @@ func (c *LedgerContract) CompleteEscrowLeg(ctx contractapi.TransactionContextInt
 	if err := putJSON(ctx, walletKey(escrow.Pagador), &passenger); err != nil {
 		return "", err
 	}
-	if err := putJSON(ctx, walletKey(leg.CarteiraMotorista), &driver); err != nil {
-		return "", err
-	}
 	if err := putJSON(ctx, escrowKey(idReserva), &escrow); err != nil {
 		return "", err
 	}
-	return saveOperation(ctx, OperationRecord{IDOperacao: idOperacao, Tipo: "complete_leg", IDReserva: idReserva, IDTrecho: idTrecho, Carteira: passageiro, Valor: leg.Valor, Estado: "CONFIRMADA", Fingerprint: fp})
+	return saveOperation(ctx, OperationRecord{
+		IDOperacao: idOperacao, Tipo: "complete_leg", IDReserva: idReserva,
+		IDTrecho: idTrecho, Carteira: passageiro, Valor: escrow.Pernas[legIndex].Valor,
+		Estado: operationState, Fingerprint: fp, Pagamentos: payouts,
+	})
 }
 
-// RefundEscrow devolve integralmente o restante ainda bloqueado. Valores de
-// pernas já concluídas permanecem pagos; não há multa nem retenção no MVP.
+// RefundEscrow devolve integralmente o valor ainda bloqueado. Como a liquidação
+// é conjunta, nenhuma perna foi paga antes da conclusão de todas elas.
 func (c *LedgerContract) RefundEscrow(ctx contractapi.TransactionContextInterface, idOperacao, idReserva, pagador string, nonce uint64, signatureHex string) (string, error) {
 	payload := refundEscrowPayload{IDOperacao: idOperacao, IDReserva: idReserva, Pagador: pagador, Nonce: nonce}
 	fp, err := fingerprint(payload)
@@ -591,7 +648,7 @@ func (c *LedgerContract) RefundEscrow(ctx contractapi.TransactionContextInterfac
 	if escrow.Pagador != pagador {
 		return "", fmt.Errorf("somente o passageiro que bloqueou o valor pode cancelar")
 	}
-	if escrow.Estado != "LOCKED" && escrow.Estado != "PARTIALLY_SETTLED" {
+	if escrow.Estado != "LOCKED" && escrow.Estado != "PARTIALLY_CONFIRMED" {
 		return "", fmt.Errorf("escrow não pode ser reembolsado: %s", escrow.Estado)
 	}
 	var passenger Wallet
@@ -605,8 +662,8 @@ func (c *LedgerContract) RefundEscrow(ctx contractapi.TransactionContextInterfac
 		return "", err
 	}
 	refund := escrow.Restante
-	if refund < 0 || passenger.Locked < refund {
-		return "", fmt.Errorf("saldo bloqueado inconsistente")
+	if refund != escrow.ValorTotal || passenger.Locked < escrow.ValorTotal {
+		return "", fmt.Errorf("saldo bloqueado inconsistente: liquidação é conjunta e ainda não houve pagamentos parciais")
 	}
 	newBalance, err := addAmount(passenger.Balance, refund)
 	if err != nil {

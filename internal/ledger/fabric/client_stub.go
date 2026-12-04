@@ -9,6 +9,11 @@ import (
 
 // Config mantém a configuração disponível para código que não foi compilado
 // com a integração Fabric habilitada.
+type PeerConfig struct {
+	Endpoint    string
+	HostAlias   string
+	TLSCertPath string
+}
 type Config struct {
 	MSPID         string
 	PeerEndpoint  string
@@ -18,6 +23,7 @@ type Config struct {
 	KeyPath       string
 	ChannelName   string
 	ChaincodeName string
+	FallbackPeers []PeerConfig
 }
 type Client struct{}
 

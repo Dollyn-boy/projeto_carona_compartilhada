@@ -1,0 +1,219 @@
+Organizations:
+  - &OrgA
+    Name: OrgAMSP
+    ID: OrgAMSP
+    MSPDir: organizations/peerOrganizations/org-a.vaijunto.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('OrgAMSP.admin', 'OrgAMSP.peer', 'OrgAMSP.client')"
+      Writers:
+        Type: Signature
+        Rule: "OR('OrgAMSP.admin', 'OrgAMSP.client')"
+      Admins:
+        Type: Signature
+        Rule: "OR('OrgAMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('OrgAMSP.peer')"
+    AnchorPeers:
+      - Host: peer0.org-a.vaijunto.local
+        Port: 7051
+    OrdererEndpoints:
+      - orderer-a.vaijunto.local:7050
+
+  - &OrgB
+    Name: OrgBMSP
+    ID: OrgBMSP
+    MSPDir: organizations/peerOrganizations/org-b.vaijunto.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('OrgBMSP.admin', 'OrgBMSP.peer', 'OrgBMSP.client')"
+      Writers:
+        Type: Signature
+        Rule: "OR('OrgBMSP.admin', 'OrgBMSP.client')"
+      Admins:
+        Type: Signature
+        Rule: "OR('OrgBMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('OrgBMSP.peer')"
+    AnchorPeers:
+      - Host: peer0.org-b.vaijunto.local
+        Port: 7051
+    OrdererEndpoints:
+      - orderer-b.vaijunto.local:7050
+
+  - &OrgC
+    Name: OrgCMSP
+    ID: OrgCMSP
+    MSPDir: organizations/peerOrganizations/org-c.vaijunto.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('OrgCMSP.admin', 'OrgCMSP.peer', 'OrgCMSP.client')"
+      Writers:
+        Type: Signature
+        Rule: "OR('OrgCMSP.admin', 'OrgCMSP.client')"
+      Admins:
+        Type: Signature
+        Rule: "OR('OrgCMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('OrgCMSP.peer')"
+    AnchorPeers:
+      - Host: peer0.org-c.vaijunto.local
+        Port: 7051
+    OrdererEndpoints:
+      - orderer-c.vaijunto.local:7050
+
+  - &OrdererOrgA
+    Name: OrdererAMSP
+    ID: OrdererAMSP
+    MSPDir: organizations/ordererOrganizations/orderer-a.vaijunto.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('OrdererAMSP.member')"
+      Writers:
+        Type: Signature
+        Rule: "OR('OrdererAMSP.member')"
+      Admins:
+        Type: Signature
+        Rule: "OR('OrdererAMSP.admin')"
+
+  - &OrdererOrgB
+    Name: OrdererBMSP
+    ID: OrdererBMSP
+    MSPDir: organizations/ordererOrganizations/orderer-b.vaijunto.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('OrdererBMSP.member')"
+      Writers:
+        Type: Signature
+        Rule: "OR('OrdererBMSP.member')"
+      Admins:
+        Type: Signature
+        Rule: "OR('OrdererBMSP.admin')"
+
+  - &OrdererOrgC
+    Name: OrdererCMSP
+    ID: OrdererCMSP
+    MSPDir: organizations/ordererOrganizations/orderer-c.vaijunto.local/msp
+    Policies:
+      Readers:
+        Type: Signature
+        Rule: "OR('OrdererCMSP.member')"
+      Writers:
+        Type: Signature
+        Rule: "OR('OrdererCMSP.member')"
+      Admins:
+        Type: Signature
+        Rule: "OR('OrdererCMSP.admin')"
+
+Capabilities:
+  Channel: &ChannelCapabilities
+    V2_0: true
+  Orderer: &OrdererCapabilities
+    V2_0: true
+  Application: &ApplicationCapabilities
+    V2_5: true
+
+Application: &ApplicationDefaults
+  Organizations:
+  Policies:
+    Readers:
+      Type: ImplicitMeta
+      Rule: "ANY Readers"
+    Writers:
+      Type: ImplicitMeta
+      Rule: "ANY Writers"
+    Admins:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Admins"
+    LifecycleEndorsement:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Endorsement"
+    Endorsement:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Endorsement"
+  Capabilities:
+    <<: *ApplicationCapabilities
+
+Orderer: &OrdererDefaults
+  OrdererType: etcdraft
+  Addresses:
+    - orderer-a.vaijunto.local:7050
+    - orderer-b.vaijunto.local:7050
+    - orderer-c.vaijunto.local:7050
+  BatchTimeout: 2s
+  BatchSize:
+    MaxMessageCount: 10
+    AbsoluteMaxBytes: 99 MB
+    PreferredMaxBytes: 512 KB
+  Organizations:
+  EtcdRaft:
+    Consenters:
+      - Host: orderer-a.vaijunto.local
+        Port: 7050
+        ClientTLSCert: organizations/ordererOrganizations/orderer-a.vaijunto.local/orderers/orderer-a.orderer-a.vaijunto.local/tls/server.crt
+        ServerTLSCert: organizations/ordererOrganizations/orderer-a.vaijunto.local/orderers/orderer-a.orderer-a.vaijunto.local/tls/server.crt
+      - Host: orderer-b.vaijunto.local
+        Port: 7050
+        ClientTLSCert: organizations/ordererOrganizations/orderer-b.vaijunto.local/orderers/orderer-b.orderer-b.vaijunto.local/tls/server.crt
+        ServerTLSCert: organizations/ordererOrganizations/orderer-b.vaijunto.local/orderers/orderer-b.orderer-b.vaijunto.local/tls/server.crt
+      - Host: orderer-c.vaijunto.local
+        Port: 7050
+        ClientTLSCert: organizations/ordererOrganizations/orderer-c.vaijunto.local/orderers/orderer-c.orderer-c.vaijunto.local/tls/server.crt
+        ServerTLSCert: organizations/ordererOrganizations/orderer-c.vaijunto.local/orderers/orderer-c.orderer-c.vaijunto.local/tls/server.crt
+  Policies:
+    Readers:
+      Type: ImplicitMeta
+      Rule: "ANY Readers"
+    Writers:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Writers"
+    Admins:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Admins"
+    BlockValidation:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Writers"
+  Capabilities:
+    <<: *OrdererCapabilities
+
+Channel: &ChannelDefaults
+  Policies:
+    Readers:
+      Type: ImplicitMeta
+      Rule: "ANY Readers"
+    Writers:
+      Type: ImplicitMeta
+      Rule: "ANY Writers"
+    Admins:
+      Type: ImplicitMeta
+      Rule: "MAJORITY Admins"
+  Capabilities:
+    <<: *ChannelCapabilities
+
+Profiles:
+  VaiJuntoChannel:
+    <<: *ChannelDefaults
+    Orderer:
+      <<: *OrdererDefaults
+      Organizations:
+        - *OrdererOrgA
+        - *OrdererOrgB
+        - *OrdererOrgC
+      Capabilities:
+        <<: *OrdererCapabilities
+    Application:
+      <<: *ApplicationDefaults
+      Organizations:
+        - *OrgA
+        - *OrgB
+        - *OrgC
+      Capabilities:
+        <<: *ApplicationCapabilities

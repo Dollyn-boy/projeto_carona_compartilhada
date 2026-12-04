@@ -100,6 +100,8 @@ type PernaEscrow struct {
 	Valor             Quantia
 	Concluida         bool
 	TxID              string
+	Liquidada         bool
+	PagamentoTxID     string
 }
 type ConsultaHistorico struct {
 	Carteira string

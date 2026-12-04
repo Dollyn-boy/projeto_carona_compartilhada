@@ -20,6 +20,7 @@ import (
 	ledgerdomain "vaijunto/internal/ledger"
 	fabricledger "vaijunto/internal/ledger/fabric"
 	"vaijunto/internal/rede"
+	"vaijunto/internal/reputacao"
 )
 
 func main() {
@@ -62,10 +63,30 @@ func main() {
 		arquivo,
 	)
 
+	// A reputação é persistida em arquivo próprio desta empresa, fora do Fabric.
+	arquivoReputacao := strings.TrimSpace(os.Getenv("VAIJUNTO_ARQUIVO_REPUTACAO"))
+	if arquivoReputacao == "" {
+		arquivoReputacao = filepath.Join(filepath.Dir(arquivo), "reputacao.json")
+	}
+	registrosReputacao, err := reputacao.Abrir(arquivoReputacao)
+	if err != nil {
+		log.Fatalf("não foi possível abrir o repositório local de reputação: %v", err)
+	}
+	log.Printf("empresa=%s; reputação off-chain carregada de %s", empresaID, arquivoReputacao)
+
 	// Le as empresas que esta instancia deve consultar.
 	peers, err := carregarPeers(empresaID, os.Getenv("VAIJUNTO_PEERS"))
 	if err != nil {
 		log.Fatalf("configuracao de empresas parceiras invalida: %v", err)
+	}
+
+	peersReputacao := make([]reputacao.Peer, 0, len(peers))
+	for _, peer := range peers {
+		peersReputacao = append(peersReputacao, reputacao.Peer{EmpresaID: peer.EmpresaID, URL: peer.URL})
+	}
+	servicoReputacao, err := reputacao.NovoFederado(empresaID, registrosReputacao, peersReputacao)
+	if err != nil {
+		log.Fatalf("configurar replicação de reputação: %v", err)
 	}
 
 	// Servico responsavel pela busca distribuida.
@@ -122,10 +143,14 @@ func main() {
 	ctx, cancelar := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancelar()
 	var recuperacaoWG sync.WaitGroup
-	recuperacaoWG.Add(1)
+	recuperacaoWG.Add(2)
 	go func() {
 		defer recuperacaoWG.Done()
 		executarRecuperacao(ctx, busca.Coordenador)
+	}()
+	go func() {
+		defer recuperacaoWG.Done()
+		executarSincronizacaoReputacao(ctx, servicoReputacao)
 	}()
 
 	// Inicia as duas interfaces. A rotina de recuperacao e independente dos
@@ -133,11 +158,11 @@ func main() {
 	erros := make(chan error, 2)
 	go func() {
 		log.Printf("empresa=%s; API REST escutando em %s", empresaID, enderecoREST)
-		erros <- api.IniciarComPeersContext(ctx, enderecoREST, empresaID, repo, peers)
+		erros <- api.IniciarComPeersEReputacaoContext(ctx, enderecoREST, empresaID, repo, peers, registrosReputacao)
 	}()
 	go func() {
 		log.Printf("empresa=%s; servidor TCP escutando em %s", empresaID, enderecoTCP)
-		erros <- rede.IniciarComBuscaEFinanceiroContext(ctx, enderecoTCP, repo, busca, financeiro)
+		erros <- rede.IniciarComBuscaEFinanceiroEReputacaoContext(ctx, enderecoTCP, repo, busca, financeiro, servicoReputacao)
 	}()
 
 	var erroServidor error
@@ -261,4 +286,26 @@ func carregarPeers(empresaLocal, configuracao string) ([]consorcio.Peer, error) 
 	}
 
 	return peers, nil
+}
+
+func executarSincronizacaoReputacao(ctx context.Context, servico *reputacao.Federado) {
+	const intervalo = 10 * time.Second
+	ticker := time.NewTicker(intervalo)
+	defer ticker.Stop()
+	tentar := func() {
+		ctxTentativa, cancelar := context.WithTimeout(ctx, 8*time.Second)
+		defer cancelar()
+		for _, aviso := range servico.Sincronizar(ctxTentativa) {
+			log.Printf("sincronização de reputação: %s", aviso)
+		}
+	}
+	tentar()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tentar()
+		}
+	}
 }

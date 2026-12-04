@@ -78,6 +78,8 @@ type escrowWire struct {
 		Valor             int64  `json:"valor"`
 		Concluida         bool   `json:"concluida"`
 		TxID              string `json:"txId"`
+		Liquidada         bool   `json:"liquidada"`
+		PagamentoTxID     string `json:"pagamentoTxId"`
 	} `json:"pernas"`
 	CriadoEm     string `json:"criadoEm"`
 	AtualizadoEm string `json:"atualizadoEm"`
@@ -290,7 +292,8 @@ func (f *FabricLedger) ConsultarEscrow(ctx context.Context, idReserva string) (l
 	}
 	for _, leg := range escrow.Pernas {
 		result.Pernas = append(result.Pernas, ledgerdomain.PernaEscrow{IDTrecho: leg.IDTrecho, EmpresaID: leg.EmpresaID,
-			CarteiraMotorista: leg.CarteiraMotorista, Valor: ledgerdomain.Quantia(leg.Valor), Concluida: leg.Concluida, TxID: leg.TxID})
+			CarteiraMotorista: leg.CarteiraMotorista, Valor: ledgerdomain.Quantia(leg.Valor),
+			Concluida: leg.Concluida, TxID: leg.TxID, Liquidada: leg.Liquidada, PagamentoTxID: leg.PagamentoTxID})
 	}
 	return result, nil
 }

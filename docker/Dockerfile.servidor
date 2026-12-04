@@ -1,14 +1,15 @@
-
-
-FROM golang:1.26-alpine AS build
+FROM golang:1.23-alpine AS build
 WORKDIR /app
+COPY go.mod ./
+RUN go mod download
 COPY . .
 
-RUN CGO_ENABLED=0 go build -o /servidor ./cmd/servidor
+# A imagem do servidor usa o cliente real do Fabric Gateway.
+RUN CGO_ENABLED=0 go build -tags fabric -trimpath -ldflags="-s -w" -o /servidor ./cmd/servidor
 
-FROM alpine:latest
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates tzdata
 COPY --from=build /servidor /servidor
 
 EXPOSE 8080 8085
-
 ENTRYPOINT ["/servidor"]

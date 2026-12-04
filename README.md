@@ -1,225 +1,57 @@
-# QUEM VAI BORA — Sistema de Caronas Compartilhadas
+# VaiJunto — Consórcio de Caronas com Hyperledger Fabric
 
-Projeto da disciplina **TEC502 — Concorrência e Conectividade**. Sistema de
-caronas compartilhadas formado por empresas independentes, clientes TCP e
-comunicação HTTP/REST entre servidores.
+Projeto acadêmico de caronas compartilhadas com três empresas independentes. Cada empresa mantém seu servidor Go, seus dados operacionais e sua reputação local. O estado financeiro compartilhado é registrado no Hyperledger Fabric.
 
-Cada empresa mantém seu próprio repositório. O servidor ao qual o passageiro
-está conectado coordena as reservas que envolvem mais de uma empresa; não há
-um coordenador central permanente.
-
-## Arquitetura
-
-docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
-
-services:
-  servidor-c:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.servidor
-    ports:
-      - "8080:8080"
-      - "8085:8085"
-    environment:
-      VAIJUNTO_EMPRESA_ID: empresa-c
-      VAIJUNTO_ENDERECO: ":8080"
-      VAIJUNTO_REST_ENDERECO: ":8085"
-      VAIJUNTO_ARQUIVO_DADOS: /dados/empresa-c.json
-      VAIJUNTO_PEERS: empresa-a=http://172.16.201.8:8085,empresa-b=http://172.16.201.6:8085
-    volumes:
-      - vaijunto-c-dados:/dados
-    restart: unless-stopped
-
-  cliente:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.cliente
-    command: ["-servidor", "172.16.201.10:8080"]
-    stdin_open: true
-    tty: true
-
-volumes:
-  vaijunto-c-dados:
-
-
-O servidor está organizado em camadas:
+## Arquitetura da Fase 3
 
 ```text
-Cliente
-  |
-  | TCP / JSON
-  v
-internal/rede
-  |
-  v
-internal/protocolo
-  |
-  v
-internal/casosdeuso
-  |
-  v
-internal/estado
-  |                 \
-  v                  v
-internal/dominio   internal/concorrencia
-
-Integração entre empresas:
-internal/consorcio <---- HTTP/REST ----> internal/api
+Computador A                         Computador B                         Computador C
+┌────────────────────────┐          ┌────────────────────────┐          ┌────────────────────────┐
+│ Servidor Go — A        │          │ Servidor Go — B        │          │ Servidor Go — C        │
+│ Peer OrgA              │◄────────►│ Peer OrgB              │◄────────►│ Peer OrgC              │
+│ Orderer A (Raft)       │◄────────►│ Orderer B (Raft)       │◄────────►│ Orderer C (Raft)       │
+│ JSON + reputacao.json  │          │ JSON + reputacao.json  │          │ JSON + reputacao.json  │
+└────────────────────────┘          └────────────────────────┘          └────────────────────────┘
+                   └──────────────────── canal Fabric `vaijunto` ────────────────────┘
 ```
 
-- **`rede`**: aceita conexões TCP e distribui requisições por uma fila de workers.
-- **`protocolo`**: define as mensagens e o framing TCP.
-- **`casosdeuso`**: autentica sessões e direciona as operações.
-- **`dominio`**: contém as regras de negócio de usuários, caronas, trechos,
-  reservas e busca de itinerários.
-- **`concorrencia`**: controla o acesso simultâneo aos trechos por meio de travas.
-- **`estado`**: mantém o repositório, a persistência JSON e as transações locais.
-- **`api`**: disponibiliza os endpoints REST usados pelas empresas.
-- **`consorcio`**: realiza a busca distribuída e coordena transações de reserva.
+- **Três organizações de peers:** `OrgAMSP`, `OrgBMSP` e `OrgCMSP`, uma por empresa.
+- **Três organizações de orderers:** `OrdererAMSP`, `OrdererBMSP` e `OrdererCMSP`, com um orderer por computador.
+- **Consenso Raft:** três orderers exigem quorum de dois; uma falha de orderer é tolerada.
+- **Política de endosso:** `OutOf(2, OrgAMSP.peer, OrgBMSP.peer, OrgCMSP.peer)`. Uma transação financeira pode ser endossada por quaisquer dois peers.
+- **Failover Gateway:** o servidor tenta seu peer local e, se ele estiver indisponível, usa peers parceiros configurados como alternativos.
+- **Ledger guard:** um contêiner auxiliar verifica periodicamente uma cópia do block store; se detectar hash de bloco inválido, interrompe o peer local para isolá-lo. O quorum dos outros dois peers/orderers pode manter a rede ativa.
 
-### Estrutura principal
+O modo de três computadores é o alvo da apresentação. Há também um Compose local com seis containers Fabric (três peers e três orderers) para desenvolvimento rápido; esse modo não comprova o requisito de computadores distintos.
 
-```text
-cmd/
-  servidor/       inicialização de uma empresa
-  cliente/        aplicação cliente TCP
+## Regras financeiras implementadas
 
-internal/
-  rede/
-  protocolo/
-  casosdeuso/
-  dominio/
-  concorrencia/
-  estado/
-  api/
-  consorcio/
-  clientenet/
-  ledger/           interface, serviço financeiro, cofre e adaptador Fabric
+1. A reserva distribuída é preparada nas empresas participantes.
+2. O valor total do itinerário é bloqueado em **um único escrow** no Fabric, com uma perna financeira por trecho.
+3. O passageiro confirma cada trecho. As confirmações intermediárias apenas marcam as pernas como concluídas; **nenhum motorista recebe antes da última confirmação**.
+4. Na confirmação da última perna, o chaincode credita todas as carteiras de motoristas na **mesma transação Fabric**. A liquidação é conjunta e atômica: todas as escritas são confirmadas ou nenhuma é.
+5. Se a reserva for cancelada antes da liquidação conjunta, o valor integral ainda bloqueado retorna ao passageiro. Não há multa nem retenção no MVP.
+6. O crédito é direcionado diretamente à carteira de cada motorista, conforme a decisão funcional do grupo.
 
-fabric/            rede Fabric e chaincode do VaiJunto
-docker/            Dockerfiles
-docs/             documentação da API entre empresas
-test/carga/       testes de concorrência e carga
-protocolo.md      protocolo TCP cliente-servidor
-docker-compose.yml
-```
+Valores financeiros usam `int64` em unidades mínimas de VJC. A taxa de demonstração `VAIJUNTO_BRL_POR_VJC_CENTAVOS=100` representa 1 VJC = R$ 1,00 e é configurável; não é uma taxa de conversão econômica real.
 
-## Executar as três empresas na mesma máquina
+## Reputação fora da blockchain
 
-Requisitos: Docker e Docker Compose.
+Avaliações, ausências, cancelamentos tardios e denúncias são armazenados em arquivos JSON separados (`reputacao.json`) em cada empresa e replicados por HTTP entre os três servidores. Não existe banco de reputação central compartilhado e nenhum desses dados é gravado no chaincode.
+
+A implementação é um registro append-only no nível da aplicação, com IDs idempotentes e encadeamento SHA-256 para detectar alterações simples. Como permanece fora da blockchain, o administrador de uma máquina ainda controla o próprio arquivo e poderia reescrevê-lo integralmente; portanto, não se deve afirmar que a reputação possui a mesma garantia de imutabilidade do ledger financeiro. A comunicação entre servidores também deve receber TLS/autenticação forte antes de uso fora de laboratório.
+
+## Pré-requisitos
+
+- Ubuntu 22.04/24.04 (WSL2 para desenvolvimento) ou Linux nos computadores do laboratório.
+- Docker Engine e Docker Compose v2.
+- Go 1.23 ou superior para executar os testes sem o Gateway real.
+- Binários Fabric 2.5.16 (`cryptogen`, `configtxgen`, `peer`, `osnadmin`) ou imagem oficial `hyperledger/fabric-tools:2.5.16`.
+- Rede IP entre os três computadores, com IPs fixos ou reservas DHCP.
+
+## Executar testes Go sem Fabric
 
 Na raiz do projeto:
-
-```bash
-docker compose config
-docker compose up --build -d
-docker compose ps
-```
-
-O Compose inicia as empresas A, B e C e o cliente, conforme definido em
-`docker-compose.yml`. Cada servidor deve ter um `VAIJUNTO_EMPRESA_ID` próprio,
-um arquivo/volume de dados independente e os outros dois servidores configurados
-em `VAIJUNTO_PEERS`. Para habilitar o ledger, execute os servidores com a tag
-Go `fabric` e configure as variáveis financeiras descritas em
-[`docs/testes-fase3.md`](docs/testes-fase3.md). O `docker-compose.yml` padrão
-continua sendo o cenário distribuído sem Fabric.
-
-Dentro da rede Docker, os peers devem usar os nomes dos serviços:
-
-```text
-A: empresa-b=http://servidor-b:8085,empresa-c=http://servidor-c:8085
-B: empresa-a=http://servidor-a:8085,empresa-c=http://servidor-c:8085
-C: empresa-a=http://servidor-a:8085,empresa-b=http://servidor-b:8085
-```
-
-Para abrir clientes conectados a cada empresa:
-
-```bash
-docker compose run --rm cliente
-docker compose run --rm cliente -servidor servidor-b:8080
-docker compose run --rm cliente -servidor servidor-c:8080
-```
-
-A porta TCP interna é `8080` e a REST interna é `8085`. No host, o Compose
-publica as portas TCP `8080` (A), `8081` (B) e `8082` (C). A flag `-servidor`
-deve corresponder à opção definida em `cmd/cliente`.
-
-Acompanhar os servidores:
-
-```bash
-docker compose logs -f servidor-a servidor-b servidor-c
-```
-
-## Executar as três empresas em máquinas diferentes
-
-Cada computador executa **somente uma empresa**. As máquinas devem ter
-conectividade IP entre si e executar a mesma versão do projeto.
-
-1. Descubra o IPv4 de cada computador (`ipconfig` no Windows).
-2. Publique as portas `8080` (TCP) e `8085` (REST) no computador de cada empresa.
-3. Configure `VAIJUNTO_EMPRESA_ID` com a identidade da empresa e `VAIJUNTO_PEERS`
-   com os IPs das outras duas máquinas.
-4. Libere as portas TCP `8080` e `8085` no firewall da rede local.
-5. Inicie, em cada computador, apenas o serviço correspondente à empresa.
-
-Exemplo de endereços:
-
-| Máquina | Empresa | IP |
-|---|---|---|
-| 1 | A | `192.168.1.10` |
-| 2 | B | `192.168.1.11` |
-| 3 | C | `192.168.1.12` |
-
-Exemplo de `VAIJUNTO_PEERS`:
-
-```text
-A: empresa-b=http://192.168.1.11:8085,empresa-c=http://192.168.1.12:8085
-B: empresa-a=http://192.168.1.10:8085,empresa-c=http://192.168.1.12:8085
-C: empresa-a=http://192.168.1.10:8085,empresa-b=http://192.168.1.11:8085
-```
-
-Substitua os IPs pelos endereços reais. Diferentemente do modo em uma única
-máquina, **não use os nomes `servidor-a`, `servidor-b` e `servidor-c`**:
-eles são nomes DNS internos do Docker. Configure as variáveis no serviço
-correspondente do `docker-compose.yml` (`environment:` ou `env_file:`).
-
-Em cada computador, inicie apenas seu servidor:
-
-```bash
-# Máquina A
-docker compose up --build -d servidor-a
-
-# Máquina B
-docker compose up --build -d servidor-b
-
-# Máquina C
-docker compose up --build -d servidor-c
-```
-
-O cliente pode ser executado em qualquer máquina com acesso ao servidor:
-
-```bash
-go run ./cmd/cliente -servidor 192.168.1.10:8080
-```
-
-Troque o IP para conectar-se a B ou C. Confirme o nome da flag em
-`cmd/cliente`, caso necessário.
-
-## Configuração dos servidores
-
-| Variável | Finalidade |
-|---|---|
-| `VAIJUNTO_EMPRESA_ID` | Identificador único e estável da empresa. |
-| `VAIJUNTO_ENDERECO` | Endereço TCP; normalmente `:8080`. |
-| `VAIJUNTO_REST_ENDERECO` | Endereço HTTP/REST; normalmente `:8085`. |
-| `VAIJUNTO_ARQUIVO_DADOS` | Caminho do JSON persistente da empresa. |
-| `VAIJUNTO_PEERS` | Lista `empresa=url` dos outros servidores. |
-
-Cada empresa deve usar um arquivo/volume de dados próprio. No Docker, use
-o nome DNS do serviço para peers na mesma rede Compose; entre máquinas,
-use o endereço IP da máquina remota.
-
-## Testes automatizados
 
 ```bash
 go test ./... -count=1
@@ -228,49 +60,202 @@ go vet ./...
 go build ./...
 ```
 
-## Observações
+Esses comandos validam a aplicação e testes com ledger/Gateway simulados. Eles não substituem a execução real da rede.
 
-- Os volumes nomeados preservam os dados. `docker compose down` remove os
-  containers, mas preserva os volumes; `docker compose down -v` também os apaga.
-- Uma reserva distribuída em estado `PENDENTE_CONFIRMAR` ou `PENDENTE_ABORTAR`
-  ainda não terminou em todos os participantes.
-- O cancelamento distribuído é global: usa o ID da transação, registra ACKs por
-  participante e pode ficar em `CANCELAMENTO_PENDENTE` até os servidores voltarem.
-- A recuperação é tentada na inicialização e a cada cinco segundos; depende do
-  retorno dos participantes e da preservação do arquivo da coordenadora.
-- A comunicação entre empresas não possui autenticação criptográfica adequada;
-  execute os testes somente em rede confiável, não exponha as portas à Internet.
+## Preparar a topologia distribuída (uma única máquina de preparação)
 
-## Fase 3 — Ledger compartilhado com Hyperledger Fabric
+A geração de certificados deve ocorrer uma única vez. Não gere identidades ou bloco de canal separadamente em cada computador.
 
-A aplicação possui um MVP financeiro integrado em código: cada usuário recebe
-uma carteira Ed25519 registrada no Fabric, com a chave privada mantida em um
-cofre AES-GCM local do servidor; a reserva distribuída bloqueia um escrow único;
-o passageiro confirma cada trecho para pagar somente o motorista correspondente;
-e o cancelamento global reembolsa o saldo restante sem multa. O coordenador
-persiste a saga no JSON e tenta recuperar operações pendentes.
+```bash
+cd fabric/network
+./scripts/prepare-network.sh
+./scripts/export-company-bundles.sh
+```
 
-O ledger é opcional. Para habilitá-lo, compile o servidor com `-tags fabric` e
-configure `VAIJUNTO_LEDGER_ENABLED=1`, `VAIJUNTO_WALLET_MASTER_KEY` e as variáveis
-do Fabric Gateway. O roteiro completo está em `docs/testes-fase3.md`.
+O resultado fica em `fabric/network/company-bundles/empresa-a`, `empresa-b` e `empresa-c`. Cada pacote contém as credenciais privadas somente da respectiva empresa, certificados TLS públicos dos parceiros, bloco do canal, Compose e scripts.
 
-**Taxa de demonstração:** `VAIJUNTO_BRL_POR_VJC_CENTAVOS=100` significa 1 VJC =
-R$ 1,00 e é apenas uma hipótese configurável para testes. O crédito inicial via
-`VAIJUNTO_LEDGER_CREDITO_INICIAL` usa `Mint` de laboratório e não representa
-emissão econômica aprovada. O cofre custodial também é simplificação de MVP,
-não solução de produção.
+**Distribua cada bundle por canal seguro somente ao computador da empresa correspondente.** Não envie os três bundles juntos e não versione os bundles no Git. Em cada computador, copie o conteúdo de seu bundle para `fabric/network/` do clone do projeto. O bundle é sensível porque contém chaves privadas MSP e TLS.
 
-Os testes locais da aplicação usam um ledger falso; a validação do Gateway real
-e do chaincode exige dependências baixadas, `test-network` ativa e implantação
-do chaincode atualizado. A rede definitiva de três organizações, a governança
-de emissão e a custódia de produção ainda não fazem parte desta entrega.
+### Configurar uma empresa
 
-Documentos:
+Em cada computador, copie o exemplo da empresa correspondente:
 
-- `docs/decisoes-ledger.md`: regras financeiras, unidades e hipóteses.
-- `docs/checklist-fase3.md`: status das etapas.
-- `docs/arquitetura-ledger-fabric.md`: arquitetura e fluxo de integração.
-- `docs/testes-fase3.md`: roteiro de compilação e testes locais.
-- `docs/ambiente-fabric-wsl2.md`: preparação do Windows 11 + WSL2.
-- `docs/entrega-chaincode-vaijunto-ledger.md`: operações e limitações do chaincode.
-- `fabric/README.md`: preparação da rede e implantação.
+```bash
+cd fabric/network
+# O bundle recebido já contém .env.company.example específico da empresa.
+cp .env.company.example .env.company
+```
+
+Edite `.env.company` e substitua os três IPs pelos IPs reais. Gere uma chave mestra custodial exclusiva para a empresa:
+
+```bash
+openssl rand -hex 32
+```
+
+Cole o resultado em `VAIJUNTO_WALLET_MASTER_KEY`. Guarde a chave: ela deve continuar igual enquanto o volume com `carteiras.enc` for reutilizado.
+
+Libere no firewall da LAN:
+
+| Porta | Componente | Direção |
+|---:|---|---|
+| 7050/TCP | Orderer | Entre os três computadores |
+| 9443/TCP | API administrativa do orderer | Administração/ingresso inicial |
+| 7051/TCP | Peer Gateway e Gossip | Entre os três computadores e clientes Gateway |
+| 8080/TCP | Servidor TCP VaiJunto | Clientes |
+| 8085/TCP | REST entre empresas e reputação | Entre empresas |
+
+O peer também usa o socket Docker local para iniciar containers de chaincode. Não exponha o socket Docker pela rede.
+
+### Subir os nós em cada computador
+
+Execute em cada máquina depois que os bundles e o `.env.company` estiverem no lugar:
+
+```bash
+cd fabric/network
+./scripts/start-company.sh
+```
+
+O script inicia exatamente um peer, um orderer, o servidor da empresa e o monitor de integridade. Os três orderers participam do canal `vaijunto`. Confira:
+
+```bash
+docker compose --env-file .env.company -f docker-compose-company.yaml ps
+docker logs -f peer0.org-a.vaijunto.local
+```
+
+No segundo comando, troque o nome do peer conforme a empresa.
+
+### Empacotar, instalar e aprovar o chaincode
+
+Em uma máquina com o clone do projeto completo, gere um pacote idêntico para as três empresas:
+
+```bash
+cd fabric/network
+./scripts/package-chaincode.sh
+```
+
+Copie o mesmo arquivo `channel-artifacts/vaijunto-ledger.tar.gz` para:
+
+```text
+company-data/empresa-a/channel-artifacts/vaijunto-ledger.tar.gz
+company-data/empresa-b/channel-artifacts/vaijunto-ledger.tar.gz
+company-data/empresa-c/channel-artifacts/vaijunto-ledger.tar.gz
+```
+
+Em cada computador, rode:
+
+```bash
+./scripts/install-approve-chaincode-company.sh
+```
+
+Depois que as três organizações tiverem aprovado, execute em um dos computadores:
+
+```bash
+./scripts/commit-chaincode-company.sh
+```
+
+Por padrão, o commit consulta os três peers, portanto os três devem estar acessíveis durante a primeira implantação. O script de instalação/aprovação pode apontar outro orderer saudável por meio de `ORDERER_TARGET=orderer-b.vaijunto.local`, por exemplo.
+
+### Iniciar um cliente
+
+Em qualquer computador com acesso ao servidor TCP:
+
+```bash
+go run ./cmd/cliente -servidor 192.168.1.10:8080
+```
+
+Substitua o IP pela máquina da empresa desejada. O cliente deve falar com a interface de sua própria empresa.
+
+## Cenário de teste da liquidação conjunta
+
+1. Crie um passageiro e motoristas nas três empresas; publique três caronas que formem um itinerário A→B→C.
+2. Confirme a reserva. Consulte o escrow e o saldo: o total deve ficar bloqueado, sem creditar os motoristas.
+3. Confirme somente o primeiro trecho. O escrow deve aparecer como `PARTIALLY_CONFIRMED`, mas o saldo de todos os motoristas deve permanecer inalterado.
+4. Confirme o segundo trecho. O mesmo comportamento deve ocorrer.
+5. Confirme o último trecho. O escrow deve mudar para `SETTLED`, o saldo bloqueado do passageiro deve zerar e todos os motoristas devem receber os respectivos valores na mesma transação (`PagamentoTxID` igual nas pernas liquidadas).
+6. Crie outra reserva e cancele antes da última confirmação. Todo o valor do escrow deve retornar ao passageiro; nenhum motorista deve ter recebido.
+7. Tente repetir a última confirmação ou cancelar escrow liquidado. A operação deve ser rejeitada ou retornar o mesmo recibo idempotente, sem crédito duplicado.
+
+## Testar tolerância a falhas
+
+### Peer indisponível
+
+```bash
+docker stop peer0.org-a.vaijunto.local
+```
+
+Envie uma consulta/operação pela empresa A. O Gateway do servidor A deve tentar os peers alternativos e a política de endosso deve permitir a operação com B e C. Depois:
+
+```bash
+docker start peer0.org-a.vaijunto.local
+```
+
+O peer que ficou offline recupera os blocos pela rede Fabric/Gossip.
+
+### Orderer indisponível
+
+```bash
+docker stop orderer-a
+```
+
+Com B e C ativos, o cluster Raft mantém quorum 2/3. Novas escritas devem continuar. Religue com `docker start orderer-a`.
+
+### Adulteração do block store local
+
+O serviço `ledger-guard` faz cópia consistente do block store e executa `ledgerutil verify` periodicamente. Quando encontra hashes incompatíveis, para o peer local para isolá-lo; os outros dois peers permanecem disponíveis. Consulte:
+
+```bash
+docker logs -f ledger-guard-a
+```
+
+O monitor pausa o peer brevemente durante a cópia. Ele usa o socket Docker do host para parar o container detectado como divergente; por isso é uma ferramenta de demonstração, com privilégio elevado, e deve ser removida/endurecida antes de produção. A verificação cobre a cadeia de blocos, não garante integridade de todos os bancos de estado ou de arquivos da aplicação.
+
+Para conferir manualmente uma cópia do ledger:
+
+```bash
+./scripts/verify-peer-ledger.sh
+```
+
+O `ledgerutil verify` detecta divergências nos hashes de blocos; a documentação do Fabric recomenda executá-lo sobre uma cópia do block store. Veja [ledgerutil](https://hyperledger-fabric.readthedocs.io/en/release-2.5/commands/ledgerutil.html).
+
+### Orderer quorum perdido
+
+Pare dois orderers. Novas operações de escrita devem parar por falta de maioria. Isso é esperado; um cluster Raft com três nós tolera uma falha, não duas.
+
+## Desenvolvimento local com seis containers
+
+Para subir os três peers e três orderers numa única máquina, gere as identidades/bloco como acima e execute:
+
+```bash
+cd fabric/network
+./scripts/network-up.sh
+```
+
+Esse Compose é útil para depuração, mas não comprova que os nós estão em computadores separados. Para desligar sem apagar dados:
+
+```bash
+./scripts/network-down.sh
+```
+
+`network-clean.sh` apaga ledger e identidades; use somente quando quiser recriar uma rede vazia.
+
+## Reputação federada fora do Fabric
+
+Cada servidor mantém `reputacao.json` em seu próprio volume. Eventos de avaliação, ausência no embarque, cancelamento tardio e denúncia são replicados pelos endpoints REST `/v1/reputacao`. Não existe banco central. O cliente só pode registrar um evento referente a outro participante da reserva; avaliações são liberadas depois que o escrow está liquidado. Ausências/denúncias são relatos enviados pelos usuários, não uma decisão automática de culpa.
+
+## Limitações do MVP
+
+- Raft tolera falhas por parada, não orderers bizantinos. A rede está preparada para falha de um dos três orderers.
+- O monitor de integridade detecta alteração de hash no block store e isola o peer; não é um mecanismo geral de segurança contra administrador malicioso com controle total do host.
+- O cofre de carteiras é custodial e a chave mestra pertence ao operador da empresa.
+- A conversão BRL/VJC é apenas de demonstração; não existe integração bancária ou resgate em reais.
+- A reputação é replicada por HTTP simples e arquivo local. Ela não possui imutabilidade equivalente ao Fabric; autenticação TLS/mTLS e política formal de contestação são evolução necessária.
+- Os testes Go sem tag `fabric` usam Gateway falso. A validação de rede real exige executar os scripts em computadores com Docker, imagens Fabric e dependências Go disponíveis.
+
+## Documentação
+
+- `fabric/network/README.md`: topologia, bundles e comandos Fabric.
+- `docs/testes-fase3.md`: roteiro de execução, liquidação conjunta e testes de falha.
+- `docs/decisoes-ledger.md`: regras financeiras e decisões explícitas do MVP.
+- `docs/arquitetura-ledger-fabric.md`: componentes, consenso e fluxo financeiro.
+- `docs/checklist-fase3.md`: correspondência entre barema e implementação.
+- `docs/guia-apresentacao-fase3.md`: roteiro de demonstração.

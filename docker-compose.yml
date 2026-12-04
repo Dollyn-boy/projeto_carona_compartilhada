@@ -1,4 +1,3 @@
-
 services:
   servidor-a:
     build:
@@ -13,8 +12,26 @@ services:
       VAIJUNTO_REST_ENDERECO: ":8085"
       VAIJUNTO_ARQUIVO_DADOS: /dados/empresa-a.json
       VAIJUNTO_PEERS: empresa-b=http://servidor-b:8085,empresa-c=http://servidor-c:8085
+      VAIJUNTO_LEDGER_ENABLED: "1"
+      VAIJUNTO_LEDGER_CREDITO_INICIAL: "${VAIJUNTO_LEDGER_CREDITO_INICIAL_A:-30000}"
+      VAIJUNTO_BRL_POR_VJC_CENTAVOS: "${VAIJUNTO_BRL_POR_VJC_CENTAVOS:-100}"
+      VAIJUNTO_WALLET_MASTER_KEY: "${VAIJUNTO_WALLET_MASTER_KEY_A:?Defina VAIJUNTO_WALLET_MASTER_KEY_A no .env}"
+      VAIJUNTO_WALLET_VAULT: /dados/carteiras.enc
+      VAIJUNTO_FABRIC_MSP_ID: OrgAMSP
+      VAIJUNTO_FABRIC_PEER_ENDPOINT: dns:///peer0.org-a.vaijunto.local:7051
+      VAIJUNTO_FABRIC_PEER_HOST_ALIAS: peer0.org-a.vaijunto.local
+      VAIJUNTO_FABRIC_FALLBACK_PEERS: "dns:///peer0.org-b.vaijunto.local:7051|peer0.org-b.vaijunto.local|/fabric-peers/org-b.vaijunto.local/peers/peer0.org-b.vaijunto.local/tls/ca.crt;dns:///peer0.org-c.vaijunto.local:7051|peer0.org-c.vaijunto.local|/fabric-peers/org-c.vaijunto.local/peers/peer0.org-c.vaijunto.local/tls/ca.crt"
+      VAIJUNTO_FABRIC_CHANNEL: vaijunto
+      VAIJUNTO_FABRIC_CHAINCODE: vaijunto-ledger
+      VAIJUNTO_FABRIC_CRYPTO_PATH: /fabric-crypto
+      VAIJUNTO_FABRIC_TLS_CERT_PATH: /fabric-crypto/peers/peer0.org-a.vaijunto.local/tls/ca.crt
+      VAIJUNTO_FABRIC_CERT_PATH: /fabric-crypto/users/Admin@org-a.vaijunto.local/msp/signcerts
+      VAIJUNTO_FABRIC_KEY_PATH: /fabric-crypto/users/Admin@org-a.vaijunto.local/msp/keystore
     volumes:
       - vaijunto-a-dados:/dados
+      - ./fabric/network/organizations/peerOrganizations/org-a.vaijunto.local:/fabric-crypto:ro
+      - ./fabric/network/organizations/peerOrganizations:/fabric-peers:ro
+    networks: [consortium]
     restart: unless-stopped
 
   servidor-b:
@@ -30,8 +47,26 @@ services:
       VAIJUNTO_REST_ENDERECO: ":8085"
       VAIJUNTO_ARQUIVO_DADOS: /dados/empresa-b.json
       VAIJUNTO_PEERS: empresa-a=http://servidor-a:8085,empresa-c=http://servidor-c:8085
+      VAIJUNTO_LEDGER_ENABLED: "1"
+      VAIJUNTO_LEDGER_CREDITO_INICIAL: "${VAIJUNTO_LEDGER_CREDITO_INICIAL_B:-30000}"
+      VAIJUNTO_BRL_POR_VJC_CENTAVOS: "${VAIJUNTO_BRL_POR_VJC_CENTAVOS:-100}"
+      VAIJUNTO_WALLET_MASTER_KEY: "${VAIJUNTO_WALLET_MASTER_KEY_B:?Defina VAIJUNTO_WALLET_MASTER_KEY_B no .env}"
+      VAIJUNTO_WALLET_VAULT: /dados/carteiras.enc
+      VAIJUNTO_FABRIC_MSP_ID: OrgBMSP
+      VAIJUNTO_FABRIC_PEER_ENDPOINT: dns:///peer0.org-b.vaijunto.local:7051
+      VAIJUNTO_FABRIC_PEER_HOST_ALIAS: peer0.org-b.vaijunto.local
+      VAIJUNTO_FABRIC_FALLBACK_PEERS: "dns:///peer0.org-a.vaijunto.local:7051|peer0.org-a.vaijunto.local|/fabric-peers/org-a.vaijunto.local/peers/peer0.org-a.vaijunto.local/tls/ca.crt;dns:///peer0.org-c.vaijunto.local:7051|peer0.org-c.vaijunto.local|/fabric-peers/org-c.vaijunto.local/peers/peer0.org-c.vaijunto.local/tls/ca.crt"
+      VAIJUNTO_FABRIC_CHANNEL: vaijunto
+      VAIJUNTO_FABRIC_CHAINCODE: vaijunto-ledger
+      VAIJUNTO_FABRIC_CRYPTO_PATH: /fabric-crypto
+      VAIJUNTO_FABRIC_TLS_CERT_PATH: /fabric-crypto/peers/peer0.org-b.vaijunto.local/tls/ca.crt
+      VAIJUNTO_FABRIC_CERT_PATH: /fabric-crypto/users/Admin@org-b.vaijunto.local/msp/signcerts
+      VAIJUNTO_FABRIC_KEY_PATH: /fabric-crypto/users/Admin@org-b.vaijunto.local/msp/keystore
     volumes:
       - vaijunto-b-dados:/dados
+      - ./fabric/network/organizations/peerOrganizations/org-b.vaijunto.local:/fabric-crypto:ro
+      - ./fabric/network/organizations/peerOrganizations:/fabric-peers:ro
+    networks: [consortium]
     restart: unless-stopped
 
   servidor-c:
@@ -47,21 +82,44 @@ services:
       VAIJUNTO_REST_ENDERECO: ":8085"
       VAIJUNTO_ARQUIVO_DADOS: /dados/empresa-c.json
       VAIJUNTO_PEERS: empresa-a=http://servidor-a:8085,empresa-b=http://servidor-b:8085
+      VAIJUNTO_LEDGER_ENABLED: "1"
+      VAIJUNTO_LEDGER_CREDITO_INICIAL: "${VAIJUNTO_LEDGER_CREDITO_INICIAL_C:-30000}"
+      VAIJUNTO_BRL_POR_VJC_CENTAVOS: "${VAIJUNTO_BRL_POR_VJC_CENTAVOS:-100}"
+      VAIJUNTO_WALLET_MASTER_KEY: "${VAIJUNTO_WALLET_MASTER_KEY_C:?Defina VAIJUNTO_WALLET_MASTER_KEY_C no .env}"
+      VAIJUNTO_WALLET_VAULT: /dados/carteiras.enc
+      VAIJUNTO_FABRIC_MSP_ID: OrgCMSP
+      VAIJUNTO_FABRIC_PEER_ENDPOINT: dns:///peer0.org-c.vaijunto.local:7051
+      VAIJUNTO_FABRIC_PEER_HOST_ALIAS: peer0.org-c.vaijunto.local
+      VAIJUNTO_FABRIC_FALLBACK_PEERS: "dns:///peer0.org-a.vaijunto.local:7051|peer0.org-a.vaijunto.local|/fabric-peers/org-a.vaijunto.local/peers/peer0.org-a.vaijunto.local/tls/ca.crt;dns:///peer0.org-b.vaijunto.local:7051|peer0.org-b.vaijunto.local|/fabric-peers/org-b.vaijunto.local/peers/peer0.org-b.vaijunto.local/tls/ca.crt"
+      VAIJUNTO_FABRIC_CHANNEL: vaijunto
+      VAIJUNTO_FABRIC_CHAINCODE: vaijunto-ledger
+      VAIJUNTO_FABRIC_CRYPTO_PATH: /fabric-crypto
+      VAIJUNTO_FABRIC_TLS_CERT_PATH: /fabric-crypto/peers/peer0.org-c.vaijunto.local/tls/ca.crt
+      VAIJUNTO_FABRIC_CERT_PATH: /fabric-crypto/users/Admin@org-c.vaijunto.local/msp/signcerts
+      VAIJUNTO_FABRIC_KEY_PATH: /fabric-crypto/users/Admin@org-c.vaijunto.local/msp/keystore
     volumes:
       - vaijunto-c-dados:/dados
+      - ./fabric/network/organizations/peerOrganizations/org-c.vaijunto.local:/fabric-crypto:ro
+      - ./fabric/network/organizations/peerOrganizations:/fabric-peers:ro
+    networks: [consortium]
     restart: unless-stopped
 
   cliente:
     build:
       context: .
       dockerfile: docker/Dockerfile.cliente
-    depends_on:
-      - servidor-a
+    depends_on: [servidor-a]
     command: ["-servidor", "servidor-a:8080"]
     stdin_open: true
     tty: true
+    networks: [consortium]
 
 volumes:
   vaijunto-a-dados:
   vaijunto-b-dados:
   vaijunto-c-dados:
+
+networks:
+  consortium:
+    external: true
+    name: vaijunto-consortium

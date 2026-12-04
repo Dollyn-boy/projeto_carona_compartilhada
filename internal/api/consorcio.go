@@ -15,6 +15,7 @@ import (
 	"vaijunto/internal/dominio"
 	"vaijunto/internal/estado"
 	"vaijunto/internal/protocolo"
+	"vaijunto/internal/reputacao"
 )
 
 type Servidor struct {
@@ -22,6 +23,7 @@ type Servidor struct {
 	repo       RepositorioConsorcio
 	transacoes RepositorioTransacoes
 	peers      map[string]bool
+	reputacao  *reputacao.Store
 }
 
 type RepositorioConsorcio interface {
@@ -59,6 +61,13 @@ func NovoServidorComPeers(empresaID string, repo RepositorioConsorcio, peers []c
 	return servidor
 }
 
+// NovoServidorComPeersEReputacao também disponibiliza a réplica off-chain de reputação.
+func NovoServidorComPeersEReputacao(empresaID string, repo RepositorioConsorcio, peers []consorcio.Peer, registros *reputacao.Store) *Servidor {
+	servidor := NovoServidorComPeers(empresaID, repo, peers)
+	servidor.reputacao = registros
+	return servidor
+}
+
 func (s *Servidor) Handler() http.Handler {
 	mux := http.NewServeMux()
 
@@ -69,6 +78,8 @@ func (s *Servidor) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/transacoes/{id}/abortar", s.abortarTransacao)
 	mux.HandleFunc("POST /v1/transacoes/{id}/cancelar", s.cancelarReservaCoordenada)
 	mux.HandleFunc("GET /v1/transacoes/{id}", s.consultarTransacao)
+	mux.HandleFunc("POST /v1/reputacao", s.receberReputacao)
+	mux.HandleFunc("GET /v1/reputacao", s.consultarReputacao)
 
 	return mux
 }
@@ -89,10 +100,20 @@ func IniciarComPeersContext(
 	repo *estado.Repositorio,
 	peers []consorcio.Peer,
 ) error {
+	return IniciarComPeersEReputacaoContext(ctx, endereco, empresaID, repo, peers, nil)
+}
+
+func IniciarComPeersEReputacaoContext(
+	ctx context.Context,
+	endereco, empresaID string,
+	repo *estado.Repositorio,
+	peers []consorcio.Peer,
+	registros *reputacao.Store,
+) error {
 	if ctx == nil {
 		return fmt.Errorf("contexto nao pode ser nil")
 	}
-	servidor := NovoServidorComPeers(empresaID, repo, peers)
+	servidor := NovoServidorComPeersEReputacao(empresaID, repo, peers, registros)
 	httpServidor := &http.Server{
 		Addr:              endereco,
 		Handler:           servidor.Handler(),
@@ -402,4 +423,45 @@ func escreverJSON(w http.ResponseWriter, status int, valor any) {
 
 func escreverErro(w http.ResponseWriter, status int, mensagem string) {
 	escreverJSON(w, status, protocolo.ErroREST{Erro: mensagem})
+}
+
+func (s *Servidor) receberReputacao(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		escreverErro(w, http.StatusMethodNotAllowed, "metodo nao permitido")
+		return
+	}
+	if s.reputacao == nil {
+		escreverErro(w, http.StatusServiceUnavailable, "repositório de reputação indisponível")
+		return
+	}
+	if !s.autorizarCoordenadora(w, r) {
+		return
+	}
+	var registro reputacao.Registro
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&registro); err != nil {
+		escreverErro(w, http.StatusBadRequest, "registro de reputação inválido: "+err.Error())
+		return
+	}
+	origemRegistro := strings.SplitN(registro.ID, ":", 2)[0]
+	if origemRegistro == "" || (origemRegistro != s.empresaID && !s.peers[origemRegistro]) {
+		escreverErro(w, http.StatusForbidden, "registro não pertence a uma empresa reconhecida do consórcio")
+		return
+	}
+	if _, err := s.reputacao.Adicionar(registro); err != nil {
+		escreverErro(w, http.StatusConflict, err.Error())
+		return
+	}
+	escreverJSON(w, http.StatusOK, map[string]string{"status": "replicado"})
+}
+
+func (s *Servidor) consultarReputacao(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		escreverErro(w, http.StatusMethodNotAllowed, "metodo nao permitido")
+		return
+	}
+	if s.reputacao == nil {
+		escreverErro(w, http.StatusServiceUnavailable, "repositório de reputação indisponível")
+		return
+	}
+	escreverJSON(w, http.StatusOK, map[string]any{"registros": s.reputacao.Consultar(r.URL.Query().Get("usuario"))})
 }

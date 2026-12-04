@@ -1,0 +1,54 @@
+OrdererOrgs:
+  - Name: OrdererA
+    Domain: orderer-a.vaijunto.local
+    EnableNodeOUs: true
+    Specs:
+      - Hostname: orderer-a
+        SANS:
+          - orderer-a.vaijunto.local
+          - localhost
+  - Name: OrdererB
+    Domain: orderer-b.vaijunto.local
+    EnableNodeOUs: true
+    Specs:
+      - Hostname: orderer-b
+        SANS:
+          - orderer-b.vaijunto.local
+          - localhost
+  - Name: OrdererC
+    Domain: orderer-c.vaijunto.local
+    EnableNodeOUs: true
+    Specs:
+      - Hostname: orderer-c
+        SANS:
+          - orderer-c.vaijunto.local
+          - localhost
+
+PeerOrgs:
+  - Name: OrgA
+    Domain: org-a.vaijunto.local
+    EnableNodeOUs: true
+    Template:
+      Count: 1
+      SANS:
+        - localhost
+    Users:
+      Count: 1
+  - Name: OrgB
+    Domain: org-b.vaijunto.local
+    EnableNodeOUs: true
+    Template:
+      Count: 1
+      SANS:
+        - localhost
+    Users:
+      Count: 1
+  - Name: OrgC
+    Domain: org-c.vaijunto.local
+    EnableNodeOUs: true
+    Template:
+      Count: 1
+      SANS:
+        - localhost
+    Users:
+      Count: 1

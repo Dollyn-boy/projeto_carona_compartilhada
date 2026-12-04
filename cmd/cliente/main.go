@@ -191,7 +191,9 @@ func menuMotorista(conexao *clientenet.Conexao, leitor *bufio.Reader) {
 		fmt.Println("2. Consultar minhas caronas")
 		fmt.Println("3. Cancelar uma carona")
 		fmt.Println("4. Consultar saldo VJC")
-		fmt.Println("5. Encerrar conexão")
+		fmt.Println("5. Registrar ocorrência/avaliar passageiro")
+		fmt.Println("6. Consultar reputação de usuário")
+		fmt.Println("7. Encerrar conexão")
 
 		switch lerInt(leitor, "Escolha: ") {
 		case 1:
@@ -203,6 +205,10 @@ func menuMotorista(conexao *clientenet.Conexao, leitor *bufio.Reader) {
 		case 4:
 			consultarSaldo(conexao)
 		case 5:
+			registrarReputacao(conexao, leitor)
+		case 6:
+			consultarReputacao(conexao, leitor)
+		case 7:
 			fmt.Println("Até mais!")
 			return
 		default:
@@ -305,9 +311,11 @@ func menuPassageiro(conexao *clientenet.Conexao, leitor *bufio.Reader, usuario s
 		fmt.Println("2. Confirmar reserva (de uma busca recente)")
 		fmt.Println("3. Consultar minhas reservas")
 		fmt.Println("4. Cancelar reserva")
-		fmt.Println("5. Confirmar trecho concluído (libera pagamento ao motorista)")
+		fmt.Println("5. Confirmar trecho concluído (pagamento conjunto ao final)")
 		fmt.Println("6. Consultar saldo VJC")
-		fmt.Println("7. Encerrar conexão")
+		fmt.Println("7. Avaliar motorista/registrar ocorrência")
+		fmt.Println("8. Consultar reputação de usuário")
+		fmt.Println("9. Encerrar conexão")
 
 		switch lerInt(leitor, "Escolha: ") {
 		case 1:
@@ -323,6 +331,10 @@ func menuPassageiro(conexao *clientenet.Conexao, leitor *bufio.Reader, usuario s
 		case 6:
 			consultarSaldo(conexao)
 		case 7:
+			registrarReputacao(conexao, leitor)
+		case 8:
+			consultarReputacao(conexao, leitor)
+		case 9:
 			fmt.Println("Até mais!")
 			return
 		default:
@@ -536,7 +548,78 @@ func confirmarTrecho(conexao *clientenet.Conexao, leitor *bufio.Reader) {
 		fmt.Println("Erro:", resp.Motivo)
 		return
 	}
-	fmt.Println("Trecho confirmado. O pagamento correspondente foi liberado ao motorista.")
+	fmt.Println("Trecho confirmado. O valor permanece bloqueado até a confirmação de todos os trechos; então os motoristas serão pagos conjuntamente.")
+}
+
+func registrarReputacao(conexao *clientenet.Conexao, leitor *bufio.Reader) {
+	transacaoID := lerLinha(leitor, "ID da transação confirmada: ")
+	avaliado := lerLinha(leitor, "Usuário participante que será avaliado/relatado: ")
+	fmt.Println("Tipo: 1-Avaliação 2-Ausência no embarque 3-Cancelamento tardio 4-Denúncia")
+	opcao := lerInt(leitor, "Escolha: ")
+	tipos := map[int]string{1: "AVALIACAO", 2: "AUSENCIA_EMBARQUE", 3: "CANCELAMENTO_TARDIO", 4: "DENUNCIA"}
+	tipo, ok := tipos[opcao]
+	if !ok {
+		fmt.Println("Tipo inválido.")
+		return
+	}
+	nota := 0
+	if tipo == "AVALIACAO" {
+		nota = lerInt(leitor, "Nota de 1 a 5: ")
+	}
+	comentario := lerLinha(leitor, "Comentário (máximo 500 caracteres; vazio para omitir): ")
+	dados, err := json.Marshal(protocolo.RegistrarReputacaoDados{TransacaoID: transacaoID, Avaliado: avaliado, Tipo: tipo, Nota: nota, Comentario: comentario})
+	if err != nil {
+		fmt.Println("erro ao preparar reputação:", err)
+		return
+	}
+	resp, err := conexao.Enviar(protocolo.Requisicao{Tipo: "registrar_reputacao", IDRequisicao: novoIDRequisicao(), Dados: dados})
+	if err != nil {
+		fmt.Println("erro de rede:", err)
+		return
+	}
+	if resp.Status != "ok" {
+		fmt.Println("Erro:", resp.Motivo)
+		return
+	}
+	fmt.Printf("Registro de reputação salvo fora da blockchain. Resposta: %s\n", resp.Dados)
+}
+
+func consultarReputacao(conexao *clientenet.Conexao, leitor *bufio.Reader) {
+	usuario := lerLinha(leitor, "Usuário para consultar (vazio para registros desta empresa): ")
+	dados, _ := json.Marshal(protocolo.ConsultarReputacaoDados{Usuario: usuario})
+	resp, err := conexao.Enviar(protocolo.Requisicao{Tipo: "consultar_reputacao", IDRequisicao: novoIDRequisicao(), Dados: dados})
+	if err != nil {
+		fmt.Println("erro de rede:", err)
+		return
+	}
+	if resp.Status != "ok" {
+		fmt.Println("Erro:", resp.Motivo)
+		return
+	}
+	var resultado struct {
+		Registros []struct {
+			ID          string    `json:"id"`
+			TransacaoID string    `json:"transacao_id"`
+			Autor       string    `json:"autor"`
+			Avaliado    string    `json:"avaliado"`
+			Tipo        string    `json:"tipo"`
+			Nota        int       `json:"nota"`
+			Comentario  string    `json:"comentario"`
+			CriadoEm    time.Time `json:"criado_em"`
+			Hash        string    `json:"hash"`
+		} `json:"registros"`
+	}
+	if err := json.Unmarshal(resp.Dados, &resultado); err != nil {
+		fmt.Println("resposta inesperada:", err)
+		return
+	}
+	if len(resultado.Registros) == 0 {
+		fmt.Println("Nenhum registro de reputação encontrado neste servidor.")
+		return
+	}
+	for _, r := range resultado.Registros {
+		fmt.Printf("[%s] %s -> %s | %s | nota=%d | transação=%s | %s | hash=%s\n", r.CriadoEm.Format(time.RFC3339), r.Autor, r.Avaliado, r.Tipo, r.Nota, r.TransacaoID, r.Comentario, r.Hash)
+	}
 }
 
 func consultarSaldo(conexao *clientenet.Conexao) {

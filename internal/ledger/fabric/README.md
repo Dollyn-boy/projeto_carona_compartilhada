@@ -47,17 +47,18 @@ O mesmo ciclo é utilizado em `cmd/servidor`: quando `VAIJUNTO_LEDGER_ENABLED=1`
 
 | Variável | Padrão de laboratório |
 |---|---|
-| `VAIJUNTO_FABRIC_MSP_ID` | `Org1MSP` |
-| `VAIJUNTO_FABRIC_PEER_ENDPOINT` | `dns:///localhost:7051` |
-| `VAIJUNTO_FABRIC_PEER_HOST_ALIAS` | `peer0.org1.example.com` |
-| `VAIJUNTO_FABRIC_CRYPTO_PATH` | `~/fabric-dev/fabric-samples/test-network/organizations/peerOrganizations/org1.example.com` |
-| `VAIJUNTO_FABRIC_TLS_CERT_PATH` | `peers/peer0.org1.example.com/tls/ca.crt` sob crypto path |
-| `VAIJUNTO_FABRIC_CERT_PATH` | `users/User1@org1.example.com/msp/signcerts` sob crypto path |
-| `VAIJUNTO_FABRIC_KEY_PATH` | `users/User1@org1.example.com/msp/keystore` sob crypto path |
-| `VAIJUNTO_FABRIC_CHANNEL` | `mychannel` |
+| `VAIJUNTO_FABRIC_MSP_ID` | `OrgAMSP` (padrão); configure `Org1MSP` só no test-network |
+| `VAIJUNTO_FABRIC_PEER_ENDPOINT` | `dns:///peer0.org-a.vaijunto.local:7051` na rede distribuída |
+| `VAIJUNTO_FABRIC_PEER_HOST_ALIAS` | `peer0.org-a.vaijunto.local` |
+| `VAIJUNTO_FABRIC_CRYPTO_PATH` | `/fabric-crypto` montado com o bundle privado da empresa |
+| `VAIJUNTO_FABRIC_TLS_CERT_PATH` | Certificado TLS do peer local |
+| `VAIJUNTO_FABRIC_CERT_PATH` | Certificado `Admin@org-X.../msp/signcerts` da própria empresa |
+| `VAIJUNTO_FABRIC_KEY_PATH` | Chave da identidade administrativa da própria empresa |
+| `VAIJUNTO_FABRIC_FALLBACK_PEERS` | Dois peers alternativos, no formato `endpoint|hostname|certificado-ca`, separados por `;` |
+| `VAIJUNTO_FABRIC_CHANNEL` | `vaijunto` na rede do consórcio |
 | `VAIJUNTO_FABRIC_CHAINCODE` | `vaijunto-ledger` |
 
-Os certificados acima são apenas os artefatos de teste. Não copiar para produção nem versionar chaves privadas.
+Para executar isoladamente com o `test-network` oficial, configure explicitamente `Org1MSP`, `mychannel` e os caminhos de `User1@org1.example.com`. Essa rede de aprendizado não é a topologia definitiva do VaiJunto. Nunca versionar chaves privadas.
 
 ## Testes
 
@@ -69,4 +70,4 @@ go test ./internal/ledger/fabric -count=1
 VAIJUNTO_LEDGER_INTEGRATION=1 go test -tags fabric ./internal/ledger/fabric -run '^TestFabricLedgerIntegration$' -v -count=1
 ```
 
-Consulte `docs/testes-fase3.md` para os passos de configuração do test-network e os comportamentos que o teste real valida.
+Consulte `fabric/network/README.md` para a topologia de três empresas e `docs/testes-fase3.md` para execução e testes. O failover abre um Gateway por peer alternativo; a identidade X.509 continua sendo da empresa que originou a requisição.

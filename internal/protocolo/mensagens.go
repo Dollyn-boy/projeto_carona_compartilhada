@@ -131,3 +131,15 @@ type ReservaResposta struct {
 type ConsultarReservasResposta struct {
 	Reservas []ReservaResposta `json:"reservas"`
 }
+
+type RegistrarReputacaoDados struct {
+	TransacaoID string `json:"transacao_id"`
+	Avaliado    string `json:"avaliado"`
+	Tipo        string `json:"tipo"`
+	Nota        int    `json:"nota,omitempty"`
+	Comentario  string `json:"comentario,omitempty"`
+}
+
+type ConsultarReputacaoDados struct {
+	Usuario string `json:"usuario,omitempty"`
+}

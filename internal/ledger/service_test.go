@@ -98,11 +98,20 @@ func (f *fakeServiceLedger) ConfirmarTrechoConcluido(_ context.Context, req Conf
 	for i := range escrow.Pernas {
 		if escrow.Pernas[i].IDTrecho == req.IDTrecho && !escrow.Pernas[i].Concluida {
 			escrow.Pernas[i].Concluida = true
-			escrow.Restante -= escrow.Pernas[i].Valor
 		}
 	}
-	if escrow.Restante == 0 {
+	allDone := true
+	for _, leg := range escrow.Pernas {
+		if !leg.Concluida {
+			allDone = false
+			break
+		}
+	}
+	if allDone {
 		escrow.Estado = "SETTLED"
+		escrow.Restante = 0
+	} else {
+		escrow.Estado = "PARTIALLY_CONFIRMED"
 	}
 	f.escrows[req.IDReserva] = escrow
 	return receipt, nil
@@ -207,6 +216,13 @@ func TestServiceCreatesWalletsBlocksPerLegAndRetriesIdempotently(t *testing.T) {
 	if chain.completeCalls != 1 {
 		t.Fatalf("confirmação repetida executou %d vezes", chain.completeCalls)
 	}
+	escrowAntesDoCancelamento, err := chain.ConsultarEscrow(ctx, "tx-reserva-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if escrowAntesDoCancelamento.Restante != 1500 || escrowAntesDoCancelamento.Estado != "PARTIALLY_CONFIRMED" {
+		t.Fatalf("o primeiro trecho não deve liberar crédito: %+v", escrowAntesDoCancelamento)
+	}
 
 	if err := service.ValidarCancelamento(ctx, "tx-reserva-1"); err != nil {
 		t.Fatal(err)
@@ -224,8 +240,8 @@ func TestServiceCreatesWalletsBlocksPerLegAndRetriesIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if escrow.Reembolsado != 500 || escrow.Restante != 0 || escrow.Estado != "CANCELLED" {
-		t.Fatalf("reembolso parcial incorreto: %+v", escrow)
+	if escrow.Reembolsado != 1500 || escrow.Restante != 0 || escrow.Estado != "CANCELLED" {
+		t.Fatalf("reembolso integral após confirmação parcial incorreto: %+v", escrow)
 	}
 }
 

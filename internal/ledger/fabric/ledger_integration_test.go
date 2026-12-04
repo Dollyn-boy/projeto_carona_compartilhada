@@ -131,7 +131,7 @@ func TestFabricLedgerIntegration(t *testing.T) {
 		t.Fatal("chaincode aceitou confirmação por carteira que não é a passageira")
 	}
 
-	// O passageiro confirma a perna A; somente a carteira do motorista A recebe 6000 unidades.
+	// O passageiro confirma a perna A; nenhum motorista recebe enquanto houver trecho pendente.
 	nonce, err = getNonce(ctx, client, passenger)
 	if err != nil {
 		t.Fatal(err)
@@ -165,15 +165,15 @@ func TestFabricLedgerIntegration(t *testing.T) {
 	}
 	balanceA, _ = adapter.ConsultarSaldo(ctx, driverA)
 	balanceB, _ = adapter.ConsultarSaldo(ctx, driverB)
-	if balanceA.Disponivel != 6000 || balanceB.Disponivel != 0 {
-		t.Fatalf("pagamento parcial errado: A=%+v B=%+v", balanceA, balanceB)
+	if balanceA.Disponivel != 0 || balanceB.Disponivel != 0 {
+		t.Fatalf("houve pagamento antes da liquidação conjunta: A=%+v B=%+v", balanceA, balanceB)
 	}
 	escrow, err := adapter.ConsultarEscrow(ctx, reserveID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if escrow.Restante != 4000 || escrow.Estado != "PARTIALLY_SETTLED" {
-		t.Fatalf("escrow parcial incorreto: %+v", escrow)
+	if escrow.Restante != 10000 || escrow.Estado != "PARTIALLY_CONFIRMED" {
+		t.Fatalf("escrow deve continuar integralmente bloqueado: %+v", escrow)
 	}
 
 	// O mesmo passageiro confirma a segunda perna com seu nonce atualizado.
@@ -197,9 +197,22 @@ func TestFabricLedgerIntegration(t *testing.T) {
 	if escrow.Estado != "SETTLED" || escrow.Restante != 0 {
 		t.Fatalf("escrow final incorreto: %+v", escrow)
 	}
+	balanceA, _ = adapter.ConsultarSaldo(ctx, driverA)
+	balanceB, _ = adapter.ConsultarSaldo(ctx, driverB)
+	if balanceA.Disponivel != 6000 || balanceB.Disponivel != 4000 {
+		t.Fatalf("liquidação conjunta não pagou todas as pernas: A=%+v B=%+v", balanceA, balanceB)
+	}
+	for _, leg := range escrow.Pernas {
+		if !leg.Liquidada || leg.PagamentoTxID == "" {
+			t.Fatalf("perna sem liquidação conjunta registrada: %+v", leg)
+		}
+	}
+	if escrow.Pernas[0].PagamentoTxID != escrow.Pernas[1].PagamentoTxID {
+		t.Fatal("as pernas não foram liquidadas na mesma transação Fabric")
+	}
 
-	// 2) Cancelamento depois de uma perna concluída: paga a perna feita e
-	// devolve ao passageiro todo o restante, sem multa ou retenção.
+	// 2) Cancelamento depois de uma confirmação parcial: nenhum motorista
+	// recebe; todo o escrow é devolvido ao passageiro, sem multa ou retenção.
 	cancelLegs := []ledgerdomain.PernaFinanceira{
 		{IDTrecho: "trecho-cancelado-A-" + suffix, EmpresaID: "empresa-a", CarteiraMotorista: driverA, Valor: 2000},
 		{IDTrecho: "trecho-cancelado-B-" + suffix, EmpresaID: "empresa-b", CarteiraMotorista: driverB, Valor: 3000},
@@ -258,15 +271,15 @@ func TestFabricLedgerIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cancelled.Estado != "CANCELLED" || cancelled.Restante != 0 || cancelled.Reembolsado != 3000 {
-		t.Fatalf("cancelamento não devolveu restante: %+v", cancelled)
+	if cancelled.Estado != "CANCELLED" || cancelled.Restante != 0 || cancelled.Reembolsado != 5000 {
+		t.Fatalf("cancelamento não devolveu todo o valor ainda bloqueado: %+v", cancelled)
 	}
 	balance, err = adapter.ConsultarSaldo(ctx, passenger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if balance.Disponivel != 18000 || balance.Bloqueado != 0 {
-		t.Fatalf("saldo do passageiro após reembolso: %+v; esperado disponível=18000 e bloqueado=0", balance)
+	if balance.Disponivel != 20000 || balance.Bloqueado != 0 {
+		t.Fatalf("saldo do passageiro após reembolso: %+v; esperado disponível=20000 e bloqueado=0", balance)
 	}
 	balanceA, err = adapter.ConsultarSaldo(ctx, driverA)
 	if err != nil {
@@ -276,8 +289,8 @@ func TestFabricLedgerIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if balanceA.Disponivel != 8000 || balanceB.Disponivel != 4000 {
-		t.Fatalf("pagamentos anteriores foram alterados pelo cancelamento: A=%+v B=%+v", balanceA, balanceB)
+	if balanceA.Disponivel != 6000 || balanceB.Disponivel != 4000 {
+		t.Fatalf("cancelamento pagou trecho parcialmente confirmado: A=%+v B=%+v", balanceA, balanceB)
 	}
 
 	// 3) Transferência comum assinada, com nonce e idempotência.
@@ -329,7 +342,7 @@ func TestFabricLedgerIntegration(t *testing.T) {
 		t.Fatal("histórico da carteira deveria conter versões")
 	}
 
-	t.Log("MVP Fabric validado: cadastro PoP, Mint de laboratório, transferência assinada, escrow multi-perna, pagamento incremental, idempotência, reembolso e histórico")
+	t.Log("MVP Fabric validado: cadastro PoP, Mint de laboratório, transferência assinada, escrow multi-perna, liquidação conjunta, idempotência, reembolso e histórico")
 }
 
 func getNonce(ctx context.Context, client GatewayClient, address string) (uint64, error) {
